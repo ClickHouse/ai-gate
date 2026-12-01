@@ -124,6 +124,8 @@ FIX_FINDINGS_STEP = (
 #     previously reported issues remain unresolved.   (one line)
 #   **Final Result:** Bugbot completed review - no issues found. 1 previously
 #     reported issue remain unresolved.               (one line)
+#   **Final Result:** Bugbot completed review - no new issues found. 1
+#     previously reported issue remain unresolved.    (one line, 2026-12-01)
 #   **Result:** Bugbot run cancelled because the base branch changed and the
 #     reviewed diff is no longer current              (one line)
 #   **Result:** Bugbot run cancelled because the review request was cancelled
@@ -133,7 +135,9 @@ _CARRIED = r"(?: [0-9]+ previously reported issues? remains? unresolved\.)?"
 _FOUND_LINE = re.compile(
     r"Bugbot completed review and found ([0-9]+) potential issues?\." + _CARRIED
 )
-_NONE_LINE = re.compile(r"Bugbot completed review - no issues found\." + _CARRIED)
+_NONE_LINE = re.compile(
+    r"Bugbot completed review - no (?:new )?issues found\." + _CARRIED
+)
 _CANCEL_LINE = re.compile(
     r"Bugbot run cancelled because (?:the base branch changed and the reviewed "
     r"diff is no longer current|the review request was cancelled)\.?"

@@ -31,6 +31,15 @@ LIVE = {
         "1 previously reported issue remain unresolved.\n",
         BugbotResult("none"),
     ),
+    "no new, one carried": (
+        "Bugbot Analysis Progress (3m 15s elapsed)\n\n"
+        "✅ Gathered PR context (4s)\n✅ Completed bug detection (3m 6s)\n"
+        "✅ Posted analysis results (4s)\n\n"
+        "**Final Result:** Bugbot completed review - no new issues found. "
+        "1 previously reported issue remain unresolved.\n\n"
+        "Request ID: 89995c9f-a179-42e3-b05a-f0247809760c\n",
+        BugbotResult("none"),
+    ),
     "cancelled, base changed": (
         "Bugbot Analysis Progress (6m 51s elapsed)\n\n"
         "✅ Gathered PR context (16s)\n✅ ❌ Run was cancelled (1s)\n\n"
