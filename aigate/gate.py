@@ -138,9 +138,13 @@ _FOUND_LINE = re.compile(
 _NONE_LINE = re.compile(
     r"Bugbot completed review - no (?:new )?issues found\." + _CARRIED
 )
+# "a new commit was pushed to the PR": live 2026-12-01 (a push 15 s into the
+# review). Unknown, it poisoned that commit's history: a force-push back to it
+# stayed red after a clean re-run.
 _CANCEL_LINE = re.compile(
     r"Bugbot run cancelled because (?:the base branch changed and the reviewed "
-    r"diff is no longer current|the review request was cancelled)\.?"
+    r"diff is no longer current|the review request was cancelled"
+    r"|a new commit was pushed to the PR)\.?"
 )
 
 

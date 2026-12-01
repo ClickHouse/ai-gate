@@ -48,6 +48,11 @@ LIVE = {
         "Request ID: 105194cd-8c67-4152-b65f-b681d22e93e4\n",
         BugbotResult("cancelled"),
     ),
+    # LIVE 2026-12-01: a push 15 s into the review.
+    "cancelled, new commit pushed": (
+        "**Result:** Bugbot run cancelled because a new commit was pushed to the PR",
+        BugbotResult("cancelled"),
+    ),
     "cancelled, request cancelled": (
         "**Result:** Bugbot run cancelled because the review request was cancelled\n",
         BugbotResult("cancelled"),
