@@ -1040,7 +1040,7 @@ def _pull_identity(slug: str, pull: github.PullRef) -> dict | None:
     base = live.get("base") or {}
     return {
         "state": live.get("state"),
-        "base": base.get("ref"),
+        "base": github.landing_branch(live),
         "retargeted_at": retargeted,
         "head": (live.get("head") or {}).get("sha"),
         "default_branch": (base.get("repo") or {}).get("default_branch"),

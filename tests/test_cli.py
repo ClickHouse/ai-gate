@@ -31,7 +31,15 @@ def test_resolve_pull_from_pull_request_event():
     assert (pr.number, pr.head_sha, pr.base_ref) == (7, "abc", "main")
 
 
-def test_resolve_pull_from_check_run_event_with_pr_attached():
+def test_resolve_pull_from_check_run_event_with_pr_attached(mocker):
+    pulls = {
+        "repos/o/r/pulls/9": {
+            "number": 9,
+            "head": {"sha": "def"},
+            "base": {"ref": "release/1"},
+        }
+    }
+    mocker.patch.object(github, "gh_json", side_effect=lambda a: pulls[a[0]])
     event = {
         "check_run": {
             "head_sha": "def",
@@ -42,6 +50,29 @@ def test_resolve_pull_from_check_run_event_with_pr_attached():
     }
     pr = github.resolve_pull(event, "o/r")
     assert (pr.number, pr.head_sha, pr.base_ref) == (9, "def", "release/1")
+
+
+def test_resolve_pull_from_a_check_run_reads_where_a_stacked_pr_lands(mocker):
+    # A check run's pull request entry is abbreviated: no stack in it.
+    pulls = {
+        "repos/o/r/pulls/9": {
+            "number": 9,
+            "head": {"sha": "def"},
+            "base": {"ref": "lower"},
+            "stack": {"base": {"ref": "main"}},
+        }
+    }
+    mocker.patch.object(github, "gh_json", side_effect=lambda a: pulls[a[0]])
+    event = {
+        "check_run": {
+            "head_sha": "def",
+            "pull_requests": [
+                {"number": 9, "head": {"sha": "def"}, "base": {"ref": "lower"}}
+            ],
+        }
+    }
+    pr = github.resolve_pull(event, "o/r")
+    assert (pr.number, pr.head_sha, pr.base_ref) == (9, "def", "main")
 
 
 def test_resolve_pull_from_status_event_looks_up_by_sha(mocker):
@@ -1249,6 +1280,7 @@ def _identity_mocks(mocker, states):
                 "ref": state.get("base", "main"),
                 "repo": {"default_branch": state.get("default", "main")},
             },
+            "stack": state.get("stack"),
         }
 
     mocker.patch.object(github, "pull_detail", side_effect=detail)
@@ -1296,6 +1328,33 @@ def test_default_branch_only(mocker, monkeypatch, capsys):
     monkeypatch.setenv("AIGATE_DEFAULT_BRANCH_ONLY", "true")
     monkeypatch.setenv("AIGATE_RESULT_JSON", "true")
     # The event says main; the live PR is into side from the start.
+    cli.main(["gate"])
+    post.assert_not_called()
+
+
+def test_a_stacked_pull_request_onto_the_default_branch_posts(
+    mocker, monkeypatch, capsys
+):
+    # Its own base is the branch of the pull request below; the stack lands
+    # on main, whose rules GitHub applies to it.
+    post = _green_gate(mocker)
+    _identity_mocks(mocker, [{"base": "feature-1", "stack": {"base": {"ref": "main"}}}])
+    monkeypatch.setenv("AIGATE_RECHECK_BEFORE_POST", "true")
+    monkeypatch.setenv("AIGATE_DEFAULT_BRANCH_ONLY", "true")
+    monkeypatch.setenv("AIGATE_RESULT_JSON", "true")
+    assert cli.main(["gate"]) == 0
+    post.assert_called_once()
+    assert _result(capsys)["stale"] is None
+
+
+def test_a_stack_onto_another_branch_posts_nothing(mocker, monkeypatch, capsys):
+    post = _green_gate(mocker)
+    _identity_mocks(
+        mocker, [{"base": "feature-1", "stack": {"base": {"ref": "release-1"}}}]
+    )
+    monkeypatch.setenv("AIGATE_RECHECK_BEFORE_POST", "true")
+    monkeypatch.setenv("AIGATE_DEFAULT_BRANCH_ONLY", "true")
+    monkeypatch.setenv("AIGATE_RESULT_JSON", "true")
     cli.main(["gate"])
     post.assert_not_called()
 

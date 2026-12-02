@@ -184,3 +184,39 @@ def test_read_config_text_encodes_the_path(mocker, path, sent):
     )
     assert github.read_config_text("o/r", "abc", path) == "x"
     assert run.call_args.args[0][2] == f"repos/o/r/contents/{sent}"
+
+
+# Native stacked pull requests: GitHub evaluates every pull request of a
+# stack against the rules of the stack's base and merges the stack into it,
+# so that, not the branch of the pull request below, is where it lands.
+STACKED = {
+    "number": 3,
+    "head": {"sha": "c" * 40},
+    "base": {"ref": "feature-2"},
+    "stack": {"base": {"ref": "main", "sha": "a" * 40}, "position": 3, "size": 3},
+}
+
+
+@pytest.mark.parametrize(
+    "pull,lands",
+    [
+        (STACKED, "main"),
+        ({"base": {"ref": "main"}}, "main"),
+        ({"base": {"ref": "main"}, "stack": None}, "main"),
+        ({"base": {"ref": "release-1"}, "stack": {"base": {}}}, "release-1"),
+        ({}, None),
+    ],
+)
+def test_landing_branch_is_the_stack_base_else_the_base(pull, lands):
+    assert github.landing_branch(pull) == lands
+
+
+def test_resolve_pull_lands_a_stacked_pull_request_on_its_stack_base():
+    pull = github.resolve_pull({"pull_request": STACKED}, "o/r")
+    assert pull.base_ref == "main"
+
+
+def test_shared_head_pull_requests_land_on_their_stack_base(mocker):
+    mocker.patch.object(github, "gh_json", return_value=[{**STACKED, "state": "open"}])
+    (ref,) = github.open_pull_refs_for_sha("o/r", "c" * 40)
+    assert ref.base_ref == "main"

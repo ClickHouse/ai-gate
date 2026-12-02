@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from aigate import cli, github
 
 SLUG = "o/r"
@@ -35,6 +37,7 @@ def _gate(
     other_prs=(),
     closed_heads=(),
     base_changed_at=None,
+    base_event="base_ref_changed",
     search_hits=None,
 ):
     """Run the gate for PR #1 (opened at OPENED) and return its exit code."""
@@ -69,7 +72,7 @@ def _gate(
         f"repos/{SLUG}/pulls/1": pr,
         f"repos/{SLUG}/issues/1/timeline": [
             (
-                [{"event": "base_ref_changed", "created_at": base_changed_at}]
+                [{"event": base_event, "created_at": base_changed_at}]
                 if base_changed_at
                 else []
             )
@@ -193,12 +196,29 @@ def test_review_after_opening_but_for_another_pull_request_does_not_count(
     assert "#2 also contains this commit" in body
 
 
-def test_review_from_before_a_base_change_does_not_count(mocker, tmp_path):
+@pytest.mark.parametrize(
+    "base_event",
+    # A person's retarget, and GitHub's own: a native stack's next pull
+    # request when the one below merges, or the base branch deleted after a
+    # squash merge, which can widen the diff with no push at all.
+    [
+        "base_ref_changed",
+        "automatic_base_change_succeeded",
+        "automatic_base_change_failed",
+    ],
+)
+def test_review_from_before_a_base_change_does_not_count(mocker, tmp_path, base_event):
     # Reviewed clean against a harmless base, then retargeted to main.
     runs = [
         _run("Cursor Bugbot", "success", "2026-11-11T10:01:00Z", "2026-11-11T10:05:00Z")
     ]
-    rc = _gate(mocker, tmp_path, runs, base_changed_at="2026-11-11T10:20:00Z")
+    rc = _gate(
+        mocker,
+        tmp_path,
+        runs,
+        base_changed_at="2026-11-11T10:20:00Z",
+        base_event=base_event,
+    )
     assert rc == 1
     assert "reviewed a different change" in github.post_check_run.call_args.args[6]
 

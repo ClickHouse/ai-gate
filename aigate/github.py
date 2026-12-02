@@ -126,15 +126,22 @@ def resolve_pull(event: dict, slug: str) -> PullRef:
     pr = event.get("pull_request")
     if isinstance(pr, dict):
         return PullRef(
-            pr["number"], pr["head"]["sha"], pr["base"]["ref"], pr.get("created_at")
+            pr["number"],
+            pr["head"]["sha"],
+            _landing_ref(pr, f"{slug}#{pr['number']}"),
+            pr.get("created_at"),
         )
 
     check_run = event.get("check_run")
     if isinstance(check_run, dict):
         prs = check_run.get("pull_requests") or []
         if prs:
+            # A check run's pull request entries are abbreviated and carry no
+            # stack: where the pull request lands is read from the pull
+            # request itself, as for every other trigger.
             p = prs[0]
-            return PullRef(p["number"], p["head"]["sha"], p["base"]["ref"])
+            landed = pull_ref(slug, p["number"]).base_ref
+            return PullRef(p["number"], p["head"]["sha"], landed)
         head_sha = check_run.get("head_sha")
         if head_sha:
             return _pull_for_sha(slug, head_sha)
@@ -151,7 +158,12 @@ def _pull_for_sha(slug: str, sha: str) -> PullRef:
     if not isinstance(data, list) or not data:
         raise GitHubError(f"No open pull request found for commit {sha}.")
     p = data[0]
-    return PullRef(p["number"], p["head"]["sha"], p["base"]["ref"], p.get("created_at"))
+    return PullRef(
+        p["number"],
+        p["head"]["sha"],
+        _landing_ref(p, f"{slug}#{p['number']}"),
+        p.get("created_at"),
+    )
 
 
 def open_pull_refs_for_sha(slug: str, sha: str) -> list[PullRef]:
@@ -169,7 +181,7 @@ def open_pull_refs_for_sha(slug: str, sha: str) -> list[PullRef]:
             if not isinstance(p, dict) or p.get("state") != "open":
                 continue
             head = (p.get("head") or {}).get("sha")
-            base = (p.get("base") or {}).get("ref")
+            base = landing_branch(p)
             if head == sha and base is not None:
                 out.append(PullRef(p["number"], head, base, p.get("created_at")))
     return out
@@ -273,17 +285,56 @@ def other_pulls_containing(slug: str, sha: str, number: int) -> list[int]:
     return result
 
 
+# Timeline events that change a pull request's base branch. A person's
+# retarget is ``base_ref_changed``; GitHub's own (a native stack's next pull
+# request when the one below merges, or the base branch deleted after a merge)
+# is ``automatic_base_change_succeeded``, and a failed attempt is counted too.
+# Each can change the diff under review without a push, so a review from
+# before it is of another change.
+BASE_CHANGE_EVENTS = frozenset(
+    {
+        "base_ref_changed",
+        "automatic_base_change_succeeded",
+        "automatic_base_change_failed",
+    }
+)
+
+
 def last_base_change(slug: str, number: int) -> str | None:
     """Return when ``number``'s base branch was last changed, or ``None``."""
     pages = gh_json([f"repos/{slug}/issues/{number}/timeline", "--paginate", "--slurp"])
     latest: str | None = None
     for page in pages if isinstance(pages, list) else []:
         for event in page if isinstance(page, list) else []:
-            if isinstance(event, dict) and event.get("event") == "base_ref_changed":
+            if isinstance(event, dict) and event.get("event") in BASE_CHANGE_EVENTS:
                 at = event.get("created_at")
                 if isinstance(at, str) and (latest is None or at > latest):
                     latest = at
     return latest
+
+
+def landing_branch(pull: dict) -> str | None:
+    """The branch a pull request's change lands on, from a REST pull object.
+
+    For a pull request in a native stack that is the stack's base, not the
+    branch of the pull request below it: GitHub evaluates every pull request
+    of a stack against the rules of the stack's base and merges the stack
+    into it (docs: "Stacked pull requests"). Otherwise it is the base.
+    """
+    stack = pull.get("stack")
+    if isinstance(stack, dict):
+        ref = (stack.get("base") or {}).get("ref")
+        if ref:
+            return str(ref)
+    return (pull.get("base") or {}).get("ref")
+
+
+def _landing_ref(pull: dict, what: str) -> str:
+    """``landing_branch``, or ``GitHubError`` when the reply names none."""
+    ref = landing_branch(pull)
+    if not ref:
+        raise GitHubError(f"{what}: no base branch in the pull request")
+    return ref
 
 
 def pull_ref(slug: str, pr_number: int) -> PullRef:
@@ -294,7 +345,7 @@ def pull_ref(slug: str, pr_number: int) -> PullRef:
     return PullRef(
         data["number"],
         data["head"]["sha"],
-        data["base"]["ref"],
+        _landing_ref(data, f"{slug}#{pr_number}"),
         data.get("created_at"),
     )
 
