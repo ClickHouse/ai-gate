@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
 
-from aigate import github
+from aigate import github, threads
 
 
 def _realistic_error(args_str, stderr):
@@ -220,3 +221,192 @@ def test_shared_head_pull_requests_land_on_their_stack_base(mocker):
     mocker.patch.object(github, "gh_json", return_value=[{**STACKED, "state": "open"}])
     (ref,) = github.open_pull_refs_for_sha("o/r", "c" * 40)
     assert ref.base_ref == "main"
+
+
+def _threads_page(ids, *, more, cursor=None):
+    nodes = [{"id": i, "isResolved": False, "comments": {"nodes": []}} for i in ids]
+    return _proc(
+        stdout=json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "author": {"login": "a"},
+                            "reviewThreads": {
+                                "pageInfo": {"hasNextPage": more, "endCursor": cursor},
+                                "nodes": nodes,
+                            },
+                        }
+                    }
+                }
+            }
+        )
+    )
+
+
+def _merged_ids(payload):
+    return [
+        n["id"]
+        for n in payload["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    ]
+
+
+def test_review_threads_follows_the_pages_and_merges_them(mocker):
+    run = mocker.patch.object(
+        github,
+        "_run",
+        side_effect=[
+            _threads_page(["t1", "t2"], more=True, cursor="c1"),
+            _threads_page(["t3"], more=False),
+        ],
+    )
+    payload = github.review_threads("o/r", 5)
+    assert _merged_ids(payload) == ["t1", "t2", "t3"]
+    # The second request carries the first page's cursor, the first has none.
+    assert "after=c1" in run.call_args_list[1].args[0]
+    assert not any(a.startswith("after=") for a in run.call_args_list[0].args[0])
+    # A complete list reads as not truncated.
+    assert threads.has_more_threads(payload) is False
+
+
+def test_review_threads_past_the_page_cap_still_reads_as_truncated(mocker):
+    pages = iter(
+        _threads_page([f"t{i}"], more=True, cursor=f"c{i}") for i in range(1000)
+    )
+    mocker.patch.object(github, "_run", side_effect=lambda *a, **k: next(pages))
+    payload = github.review_threads("o/r", 5)
+    assert len(_merged_ids(payload)) == github._MAX_THREAD_PAGES
+    assert threads.has_more_threads(payload) is True
+
+
+def test_review_threads_without_a_pull_request_is_refused(mocker):
+    # The parser reads a reply with no pull request as "no findings".
+    mocker.patch.object(
+        github, "_run", return_value=_proc(stdout='{"errors": [{"message": "x"}]}')
+    )
+    with pytest.raises(github.GitHubError):
+        github.review_threads("o/r", 5)
+
+
+def test_review_threads_reads_a_single_page_with_one_request(mocker):
+    run = mocker.patch.object(
+        github, "_run", return_value=_threads_page(["t1"], more=False)
+    )
+    github.review_threads("o/r", 5)
+    assert run.call_count == 1
+
+
+def test_review_threads_a_later_page_without_the_pull_request_is_refused(mocker):
+    # A read that goes wrong half way is a failed read a rerun can fix, not a
+    # list "over the cap" (which says a rerun cannot help).
+    mocker.patch.object(
+        github,
+        "_run",
+        side_effect=[
+            _threads_page(["t1"], more=True, cursor="c1"),
+            _proc(stdout='{"errors": [{"message": "x"}]}'),
+        ],
+    )
+    with pytest.raises(github.GitHubError):
+        github.review_threads("o/r", 5)
+
+
+def test_review_threads_with_more_pages_but_no_cursor_is_refused(mocker):
+    mocker.patch.object(
+        github, "_run", return_value=_threads_page(["t1"], more=True, cursor=None)
+    )
+    with pytest.raises(github.GitHubError):
+        github.review_threads("o/r", 5)
+
+
+def _reply(threads, errors=None):
+    body = {"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}
+    if errors:
+        body["errors"] = errors
+    return _proc(stdout=json.dumps(body))
+
+
+_LATER_PARTIAL = [
+    _reply(None, errors=[{"message": "x"}]),
+    _reply(None),
+    _reply({"nodes": []}),
+    _reply({"nodes": [], "pageInfo": {}}),
+    _reply({"nodes": [], "pageInfo": {"hasNextPage": False}}, errors=[{"m": "x"}]),
+    _reply({"nodes": [None], "pageInfo": {"hasNextPage": False}}),
+]
+
+
+@pytest.mark.parametrize("later", range(len(_LATER_PARTIAL)))
+def test_review_threads_a_partial_later_page_is_refused(mocker, later):
+    mocker.patch.object(
+        github,
+        "_run",
+        side_effect=[
+            _threads_page(["t1"], more=True, cursor="c1"),
+            _LATER_PARTIAL[later],
+        ],
+    )
+    with pytest.raises(github.GitHubError):
+        github.review_threads("o/r", 5)
+
+
+@pytest.mark.parametrize("first", range(len(_LATER_PARTIAL)))
+def test_review_threads_a_partial_first_page_is_refused(mocker, first):
+    # GraphQL `errors` next to a usable pull request can leave null thread
+    # nodes, which the parser skips: an open finding would vanish.
+    mocker.patch.object(github, "_run", return_value=_LATER_PARTIAL[first])
+    with pytest.raises(github.GitHubError):
+        github.review_threads("o/r", 5)
+
+
+def test_review_threads_a_first_page_with_errors_and_threads_is_refused(mocker):
+    mocker.patch.object(
+        github,
+        "_run",
+        return_value=_reply(
+            {
+                "nodes": [{"id": "t1", "isResolved": False, "comments": {"nodes": []}}],
+                "pageInfo": {"hasNextPage": False},
+            },
+            errors=[{"message": "partial"}],
+        ),
+    )
+    with pytest.raises(github.GitHubError):
+        github.review_threads("o/r", 5)
+
+
+def test_review_threads_a_thread_seen_on_two_pages_is_kept_once(mocker):
+    mocker.patch.object(
+        github,
+        "_run",
+        side_effect=[
+            _threads_page(["t1", "t2"], more=True, cursor="c1"),
+            _threads_page(["t2", "t3"], more=False),
+        ],
+    )
+    assert _merged_ids(github.review_threads("o/r", 5)) == ["t1", "t2", "t3"]
+
+
+@pytest.mark.parametrize("threads_value", ["null", "[]", '"x"'])
+def test_review_threads_a_first_page_without_a_thread_list_is_refused(
+    mocker, threads_value
+):
+    # A pull request with a null or malformed reviewThreads is a partial reply,
+    # not an empty review: GitHubError, which every caller fails closed on.
+    mocker.patch.object(
+        github,
+        "_run",
+        return_value=_proc(
+            stdout=json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {"reviewThreads": json.loads(threads_value)}
+                        }
+                    }
+                }
+            )
+        ),
+    )
+    with pytest.raises(github.GitHubError):
+        github.review_threads("o/r", 5)

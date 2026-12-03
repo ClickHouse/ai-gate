@@ -650,53 +650,116 @@ def _read_changed_paths(slug: str, pr_number: int) -> list[str]:
     return paths
 
 
-def review_threads(slug: str, pr_number: int) -> dict:
-    """Fetch a pull request's review threads via GraphQL, as the raw payload.
+#: Review threads are read 100 to a GraphQL page, at most ``_MAX_THREAD_PAGES``
+#: pages. A pull request past ``MAX_REVIEW_THREADS`` threads still reads as
+#: truncated (``pageInfo.hasNextPage``), so the callers refuse as before.
+_MAX_THREAD_PAGES = 10
+MAX_REVIEW_THREADS = 100 * _MAX_THREAD_PAGES
 
-    ``threads.parse_review_threads`` parses it. ``pageInfo`` lets a caller tell
-    a truncated list from a complete one.
-    """
-    owner, name = slug.split("/", 1)
-    query = """
-    query($owner:String!, $name:String!, $pr:Int!) {
-      repository(owner:$owner, name:$name) {
-        pullRequest(number:$pr) {
-          author { login }
-          reviewThreads(first: 100) {
+_REVIEW_THREADS_QUERY = """
+query($owner:String!, $name:String!, $pr:Int!, $after:String) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$pr) {
+      author { login }
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          resolvedBy { login }
+          comments(first: 50) {
             pageInfo { hasNextPage }
-            nodes {
-              id
-              isResolved
-              isOutdated
-              path
-              resolvedBy { login }
-              comments(first: 50) {
-                pageInfo { hasNextPage }
-                nodes { url author { login } originalCommit { oid } }
-              }
-            }
+            nodes { url author { login } originalCommit { oid } }
           }
         }
       }
     }
+  }
+}
+"""
+
+
+def review_threads(slug: str, pr_number: int) -> dict:
+    """Fetch a pull request's review threads via GraphQL, as the raw payload.
+
+    ``threads.parse_review_threads`` parses it. Pages are followed and merged
+    into one payload, so a long review is read whole. ``pageInfo.hasNextPage``
+    is True only when the page cap was reached with threads still unread, which
+    lets a caller tell a truncated list from a complete one.
     """
-    proc = _run(
-        [
-            "gh",
-            "api",
-            "graphql",
-            "-f",
-            f"query={query}",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "-F",
-            f"pr={pr_number}",
-        ],
-        capture_output=True,
-        text=True,
-    )
+    owner, name = slug.split("/", 1)
+    merged = _review_threads_page(owner, name, pr_number, None)
+    merged_threads, page_info = _read_thread_page(merged, slug, pr_number)
+    merged_nodes = list(merged_threads["nodes"])
+    for _ in range(_MAX_THREAD_PAGES - 1):
+        after = page_info.get("endCursor")
+        if not page_info["hasNextPage"]:
+            break
+        if not after:
+            raise GitHubError(
+                f"GraphQL reply for {slug}#{pr_number} has more review threads "
+                f"but no cursor to read them"
+            )
+        page = _review_threads_page(owner, name, pr_number, after)
+        threads, page_info = _read_thread_page(page, slug, pr_number)
+        seen = {n.get("id") for n in merged_nodes}
+        merged_nodes += [n for n in threads["nodes"] if n.get("id") not in seen]
+    merged_threads["nodes"] = merged_nodes
+    merged_threads["pageInfo"] = page_info
+    return merged
+
+
+def _read_thread_page(page: dict, slug: str, pr_number: int) -> tuple[dict, dict]:
+    """The ``reviewThreads`` object and its ``pageInfo`` of one reply, or refuse.
+
+    The parser reads a reply with no pull request, no thread list or a null
+    thread node as "no findings", so any reply that is partial (GraphQL
+    ``errors``, a missing pull request or thread list, no usable ``pageInfo``,
+    a node that is not an object) is a failed read: ``GitHubError``, which every
+    caller fails closed on and which a rerun can fix.
+    """
+    where = f"GraphQL reply for {slug}#{pr_number}"
+    if page.get("errors"):
+        raise GitHubError(f"{where} carries errors: {page['errors']!r}"[:300])
+    pr = _page_pull_request(page)
+    threads = pr.get("reviewThreads") if pr else None
+    if not isinstance(threads, dict):
+        raise GitHubError(f"{where} has no reviewThreads list")
+    info = threads.get("pageInfo")
+    if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+        raise GitHubError(f"{where} has no usable pageInfo")
+    nodes = threads.get("nodes")
+    if not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes):
+        raise GitHubError(f"{where} has a missing or null thread node")
+    return threads, info
+
+
+def _page_pull_request(page: dict) -> dict | None:
+    pr = (((page.get("data") or {}).get("repository") or {}).get("pullRequest")) or None
+    return pr if isinstance(pr, dict) else None
+
+
+def _review_threads_page(
+    owner: str, name: str, pr_number: int, after: str | None
+) -> dict:
+    cmd = [
+        "gh",
+        "api",
+        "graphql",
+        "-f",
+        f"query={_REVIEW_THREADS_QUERY}",
+        "-F",
+        f"owner={owner}",
+        "-F",
+        f"name={name}",
+        "-F",
+        f"pr={pr_number}",
+    ]
+    if after:
+        cmd += ["-f", f"after={after}"]
+    proc = _run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise GitHubError(f"gh api graphql failed: {proc.stderr.strip()}")
     try:

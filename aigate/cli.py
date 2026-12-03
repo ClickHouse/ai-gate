@@ -379,7 +379,8 @@ def _with_accepted_findings(
         return _failed(f"could not read the AI reviewer's findings — {exc}")
     if threads.has_more_threads(data):
         return _failed(
-            f"pull request #{pull.number} has more than 100 review threads; "
+            f"pull request #{pull.number} has more than "
+            f"{github.MAX_REVIEW_THREADS} review threads; "
             "refusing to judge a truncated list.",
             rerun_helps=False,
         )
@@ -1349,7 +1350,8 @@ def _enforce(
             raw = github.review_threads(slug, pull.number)
         if threads.has_more_threads(raw):
             raise github.GitHubRefusalError(
-                f"pull request #{pull.number} has more than 100 review threads; "
+                f"pull request #{pull.number} has more than "
+                f"{github.MAX_REVIEW_THREADS} review threads; "
                 f"refusing to judge a truncated list."
             )
         pr_author, findings = threads.parse_review_threads(raw, reviewer_login)
