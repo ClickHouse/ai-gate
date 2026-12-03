@@ -129,6 +129,10 @@ FIX_FINDINGS_STEP = (
 #   **Result:** Bugbot run cancelled because the base branch changed and the
 #     reviewed diff is no longer current              (one line)
 #   **Result:** Bugbot run cancelled because the review request was cancelled
+#   **Final Result:** Bugbot completed review - no issues found! ✅
+#                                                     (2026-12-03)
+#   **Final Result:** Bugbot skipped this commit because no file changed since
+#     the last review.                                (one line, 2026-12-03)
 # Anything else is not understood.
 _RESULT_LINE = re.compile(r"^[ \t]*\*\*(Final Result|Result):\*\*[ \t]*(.*?)[ \t]*$")
 _CARRIED = r"(?: [0-9]+ previously reported issues? remains? unresolved\.)?"
@@ -136,7 +140,15 @@ _FOUND_LINE = re.compile(
     r"Bugbot completed review and found ([0-9]+) potential issues?\." + _CARRIED
 )
 _NONE_LINE = re.compile(
-    r"Bugbot completed review - no (?:new )?issues found\." + _CARRIED
+    r"Bugbot completed review - no (?:new )?issues found(?:\.|! ✅)" + _CARRIED
+)
+# Bugbot reviews a pull request's own change: after a rebase or a merge of the
+# base that leaves it unchanged, it skips the new head (neutral) and never
+# reviews it by itself. A skip reviewed nothing, like a cancel: it is no
+# review of this commit, never findings, and never poisons the commit's
+# history, so a ``bugbot run`` review afterwards decides (#21389, #21347).
+_SKIP_LINE = re.compile(
+    r"Bugbot skipped this commit because no file changed since the last review\.?"
 )
 # "a new commit was pushed to the PR": live 2026-12-01 (a push 15 s into the
 # review). Unknown, it poisoned that commit's history: a force-push back to it
@@ -151,8 +163,8 @@ _CANCEL_LINE = re.compile(
 @dataclass(frozen=True)
 class BugbotResult:
     """What a Bugbot run's summary says: ``kind`` is ``found`` (``count`` new
-    findings), ``none`` (no new ones), ``cancelled`` (no review) or
-    ``unknown``."""
+    findings), ``none`` (no new ones), ``cancelled`` or ``skipped`` (no
+    review, ``NO_REVIEW``) or ``unknown``."""
 
     kind: str
     count: int = 0
@@ -172,18 +184,35 @@ def bugbot_result(summary: str | None) -> BugbotResult:
             return BugbotResult("found", int(m.group(1)))
         if _NONE_LINE.fullmatch(text):
             return BugbotResult("none")
+        if _SKIP_LINE.fullmatch(text):
+            return BugbotResult("skipped")
     elif _CANCEL_LINE.fullmatch(text):
         return BugbotResult("cancelled")
     return BugbotResult("unknown")
 
 
-def is_cancelled(signal: Signal) -> bool:
-    """Whether the run is one Bugbot cancelled before reviewing: no review.
+# Result kinds of a run that reviewed nothing.
+NO_REVIEW = frozenset({"cancelled", "skipped"})
 
-    Only a run whose summary is known can be recognised; any other run counts
-    as what its conclusion says.
+
+def is_no_review(signal: Signal) -> bool:
+    """Whether the run is one Bugbot cancelled before reviewing, or skipped.
+
+    Bugbot's own runs only (its App and check name): the wording means
+    nothing in another reviewer's summary. Only a run whose summary is known
+    can be recognised; any other run counts as what its conclusion says.
     """
-    return bool(signal.summary) and bugbot_result(signal.summary).kind == "cancelled"
+    return (
+        is_reviewer_run(signal, REVIEWERS["bugbot"])
+        and bool(signal.summary)
+        and bugbot_result(signal.summary).kind in NO_REVIEW
+    )
+
+
+def is_skipped(signal: Signal) -> bool:
+    """Whether the run is a Bugbot skip: the change is unchanged since its last
+    review, so it will not review this commit unless asked (``bugbot run``)."""
+    return is_no_review(signal) and bugbot_result(signal.summary).kind == "skipped"
 
 
 def is_reviewer_run(signal: Signal, reviewer: Reviewer) -> bool:
@@ -218,7 +247,7 @@ def all_required_green(
     for key in required:
         rv = REVIEWERS[key]
         # Like ``decide``: a run cancelled before it reviewed is no review.
-        mine = [s for s in signals if is_reviewer_run(s, rv) and not is_cancelled(s)]
+        mine = [s for s in signals if is_reviewer_run(s, rv) and not is_no_review(s)]
         if not mine:
             waiting.append(f"{rv.label} (missing)")
         elif any(s.conclusion == PENDING for s in mine):
@@ -252,10 +281,16 @@ def decide(
 
     for key in required:
         rv = REVIEWERS[key]
-        # A run cancelled before it reviewed is no review at all.
-        mine = [s for s in signals if is_reviewer_run(s, rv) and not is_cancelled(s)]
+        # A run cancelled before it reviewed, or a skip, is no review at all.
+        mine = [s for s in signals if is_reviewer_run(s, rv) and not is_no_review(s)]
         if not mine:
-            if any(is_reviewer_run(s, rv) for s in earlier):
+            if any(is_reviewer_run(s, rv) and is_skipped(s) for s in signals):
+                waiting.append(
+                    f"{rv.label} skipped this commit: the pull request's change is "
+                    f"the same as when it last reviewed (a rebase or a merge of the "
+                    f"base), and it does not review a skipped commit by itself."
+                )
+            elif any(is_reviewer_run(s, rv) for s in earlier):
                 waiting.append(
                     f"{rv.label}'s review on this commit is from before this pull "
                     f"request was opened or its base last changed, so it reviewed a "

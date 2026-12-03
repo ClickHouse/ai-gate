@@ -861,6 +861,81 @@ def test_all_required_green_skips_a_cancelled_run_like_decide(summary):
     assert all_required_green(["bugbot"], [cancel])[0] is False
 
 
+# --- Bugbot skipped a head whose change it already reviewed --------------------
+
+# LIVE 2026-12-03 (langfuse#21389 rebased onto newer main; #21347 merged main).
+SKIPPED = (
+    "Bugbot Analysis Progress (8s elapsed)\n\n"
+    "✅ Gathered PR context (8s)\n✅ No file changed since the last review (0s)\n\n"
+    "**Final Result:** Bugbot skipped this commit because no file changed since "
+    "the last review.\n\nRequest ID: c04564cb-32a2-4428-b8a0-f8295e6cf30d\n"
+)
+
+
+def test_a_skip_reports_no_findings():
+    got = cli._reported_findings(["bugbot"], [_run("neutral", "t", SKIPPED)])
+    assert (got.count, got.unknown) == (0, False)
+
+
+def test_a_skip_then_a_bugbot_run_review_is_green(mocker):
+    # #21389: the skip used to poison the commit ("history cannot be trusted"),
+    # so the clean review a `bugbot run` asked for afterwards never counted.
+    _setup(
+        mocker,
+        [
+            _run("neutral", "2026-12-03T09:50:07Z", SKIPPED),
+            _run(SUCCESS, "2026-12-03T10:11:20Z"),
+        ],
+    )
+    assert cli.main(["gate"]) == 0
+
+
+def test_a_lone_skip_is_no_review_and_says_so(mocker):
+    post = _setup(mocker, [])
+    skip = _run("neutral", "2026-12-03T09:50:07Z", SKIPPED)
+    _latest_and_history(mocker, [skip], [skip])
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[4] != "success"
+    assert "skipped this commit" in post.call_args.args[6]
+    assert "found issues" not in post.call_args.args[5]
+
+
+def test_a_skip_then_findings_are_judged_normally(mocker):
+    runs = [
+        _run("neutral", "2026-12-03T09:50:07Z", SKIPPED),
+        _run("neutral", "2026-12-03T10:11:20Z"),
+    ]
+    _setup(mocker, runs, _thread(resolved_by="dev", replies=["dev"]), author="dev")
+    assert cli.main(["gate"]) == 1
+    _setup(mocker, runs, _thread(resolved_by="maintainer", replies=["maintainer"]))
+    assert cli.main(["gate"]) == 0
+
+
+def test_a_skip_is_never_green_on_its_own_for_the_approver():
+    from aigate.gate import all_required_green
+
+    skip = _run("neutral", "2026-12-03T09:50:07Z", SKIPPED)
+    ok, waiting = all_required_green(["bugbot"], [skip])
+    assert ok is False and waiting
+    clean = _run(SUCCESS, "2026-12-03T10:11:20Z")
+    assert all_required_green(["bugbot"], [skip, clean]) == (True, [])
+
+
+def test_the_skip_wording_from_another_app_is_not_a_skip():
+    from aigate.gate import is_no_review, is_skipped
+
+    other = Signal(
+        app_slug="someone-else",
+        name="Cursor Bugbot",
+        conclusion="neutral",
+        started_at="t",
+        completed_at="t",
+        summary=SKIPPED,
+    )
+    assert not is_no_review(other) and not is_skipped(other)
+    assert is_skipped(_run("neutral", "t", SKIPPED))
+
+
 def test_review_signals_reads_every_run_only_behind_a_cancel(mocker):
     clean = _run(SUCCESS, "2026-11-27T05:00:00Z")
     cancel = _run("neutral", "2026-11-27T05:46:00Z", CANCELLED[0])

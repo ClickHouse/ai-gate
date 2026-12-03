@@ -35,7 +35,7 @@ from .gate import (
     Signal,
     bugbot_result,
     decide,
-    is_cancelled,
+    is_no_review,
     is_reviewer_run,
 )
 from .gateconfig import GATE_CONFIG_PATH, load_gate_config
@@ -291,7 +291,8 @@ def _reported_findings(required: list[str], history: list[Signal]) -> Reported:
             count += result.count
         elif result.kind == "unknown":
             unknown = True
-        # "none" (nothing new) and "cancelled" (no review) report no findings.
+        # "none" (nothing new), "cancelled" and "skipped" (no review) report no
+        # findings.
     return Reported(count, unknown, runs)
 
 
@@ -820,7 +821,7 @@ def evaluate(
         opened_at = _opened_at(slug, pull)
     except github.GitHubError as exc:
         return _failed(f"could not read the AI review — {exc}")
-    if any(is_cancelled(s) for s in signals):
+    if any(is_no_review(s) for s in signals):
         # A caller's runs (or GitHub's latest-only listing) show a cancelled
         # run, which is no review: decide on every run instead, so the review
         # before it is the one that counts (``decide`` skips cancelled runs).

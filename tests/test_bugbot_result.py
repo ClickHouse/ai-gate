@@ -57,6 +57,26 @@ LIVE = {
         "**Result:** Bugbot run cancelled because the review request was cancelled\n",
         BugbotResult("cancelled"),
     ),
+    # LIVE 2026-12-03, langfuse#21389 a354a1cc (a `bugbot run` review).
+    "none, exclaimed": (
+        "Bugbot Analysis Progress (3m 20s elapsed)\n\n"
+        "✅ Gathered PR context (9s)\n✅ Completed bug detection (3m 9s)\n"
+        "✅ Posted analysis results (2s)\n\n"
+        "**Final Result:** Bugbot completed review - no issues found! ✅\n\n"
+        "Request ID: 7880f24e-0e25-413c-ad91-d68a25d3e271\n",
+        BugbotResult("none"),
+    ),
+    # LIVE 2026-12-03, langfuse#21389 a354a1cc: a rebase onto newer main
+    # (#21347: a merge of main) left the pull request's change as it was.
+    "skipped, nothing changed": (
+        "Bugbot Analysis Progress (8s elapsed)\n\n"
+        "✅ Gathered PR context (8s)\n"
+        "✅ No file changed since the last review (0s)\n\n"
+        "**Final Result:** Bugbot skipped this commit because no file changed "
+        "since the last review.\n\n"
+        "Request ID: c04564cb-32a2-4428-b8a0-f8295e6cf30d\n",
+        BugbotResult("skipped"),
+    ),
 }
 
 
@@ -85,6 +105,13 @@ def test_the_live_summaries_are_read(name):
         "**Result:** Bugbot completed review - no issues found.\n",
         "**Final Result:** Bugbot run cancelled because the review request was "
         "cancelled\n",
+        "**Result:** Bugbot skipped this commit because no file changed since "
+        "the last review.\n",
+        # The skip wording with more on the line is not a skip.
+        "**Final Result:** Bugbot skipped this commit because no file changed "
+        "since the last review. Found 1 potential issue.\n",
+        "**Final Result:** Bugbot completed review - no issues found! ✅ Bugbot "
+        "failed to post 2 issues.\n",
         # Nothing at all.
         "",
         None,

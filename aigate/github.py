@@ -584,10 +584,10 @@ def review_signals(slug: str, sha: str) -> list[Signal]:
     is one Bugbot cancelled before reviewing (no review), every run is read
     instead, so the review before it is the one that counts.
     """
-    from .gate import is_cancelled  # gate imports nothing from here
+    from .gate import is_no_review  # gate imports nothing from here
 
     signals = signals_for(slug, sha)
-    if any(is_cancelled(s) for s in signals):
+    if any(is_no_review(s) for s in signals):
         signals = signals_for(slug, sha, all_runs=True)
     return signals
 
