@@ -426,11 +426,11 @@ def test_a_custom_role_based_on_maintain_is_maintain(mocker):
     # permission folds it to write; user.permissions carries what it grants.
     payload = json.loads(_PERMISSION_FIXTURE.read_text())
     assert (payload["role_name"], payload["permission"]) == (
-        "maintain-advisories",
+        "custom-maintain",
         "write",
     )
     mocker.patch.object(github, "gh_json", return_value=payload)
-    assert github.repo_role_name("o/r", "nkabardin") == "maintain"
+    assert github.repo_role_name("o/r", "maintainer") == "maintain"
 
 
 @pytest.mark.parametrize(

@@ -23,13 +23,14 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import codeowners, escalation, github, reviewers, threads
+from . import carry, codeowners, escalation, github, reviewers, threads
 from .gate import (
     BUGBOT_RERUN_COMMENT,
     FAILURE,
     FIX_FINDINGS_STEP,
     PENDING,
     SUCCESS,
+    UNKNOWN_WORDING_EVENT,
     Decision,
     Outcome,
     Signal,
@@ -37,6 +38,7 @@ from .gate import (
     decide,
     is_no_review,
     is_reviewer_run,
+    unknown_result_lines,
 )
 from .gateconfig import GATE_CONFIG_PATH, load_gate_config
 from .ledger import dispose
@@ -291,8 +293,8 @@ def _reported_findings(required: list[str], history: list[Signal]) -> Reported:
             count += result.count
         elif result.kind == "unknown":
             unknown = True
-        # "none" (nothing new), "cancelled" and "skipped" (no review) report no
-        # findings.
+        # "none" (nothing new), "cancelled", "skipped" and "local" (no review)
+        # report no findings.
     return Reported(count, unknown, runs)
 
 
@@ -829,8 +831,25 @@ def evaluate(
             signals = github.signals_for(slug, pull.head_sha, all_runs=True)
         except github.GitHubError as exc:
             return _failed(f"could not read the AI review's earlier runs — {exc}")
+    _report_unknown_wordings(slug, pull.number, signals)
     current, earlier = _split_by_opening(signals, opened_at)
+    # Bugbot skipped this head (a rebase or a merge of the base left the pull
+    # request's change as it reviewed it): its clean review of the earlier
+    # head stands in for it (aigate.carry).
+    carried = _carry(slug, pull, required, current, opened_at)
+    if carried is not None:
+        signals = [*signals, carried.signal]
+        current = [*current, carried.signal]
     decision = decide(required, current, earlier=earlier)
+    if carried is not None and decision.outcome == SUCCESS:
+        decision = dataclasses.replace(
+            decision,
+            summary=(
+                f"{decision.summary}\n\nBugbot skipped this commit as unchanged "
+                f"since its clean review of {carried.from_head[:12]}, which it "
+                "carries."
+            ),
+        )
     # Findings are review threads, and only a reviewer that posts threads has
     # them. When every required reviewer is conclusion-only, no thread is a
     # finding: its verdict is its check, cleared by a re-review or a human.
@@ -868,6 +887,9 @@ def evaluate(
             history = github.signals_for(slug, pull.head_sha, all_runs=True)
         except github.GitHubError as exc:
             return _failed(f"could not read the AI review's earlier runs — {exc}")
+        # A clean re-run hides an unknown run from the latest-only listing,
+        # yet that run is what keeps the gate red here: report it too.
+        _report_unknown_wordings(slug, pull.number, history)
         reported = _reported_findings(threaded, history)
         if reported.near_cap or (decision.outcome == SUCCESS and reported.unknown):
             decision = _history_untrusted(reported)
@@ -933,6 +955,53 @@ def evaluate(
                 via_human_fallback=True,
             )
     return decision
+
+
+# Result lines already reported by this process (one gate run reads a commit
+# more than once).
+_REPORTED_WORDINGS: set[tuple[str, int, str]] = set()
+
+
+def _report_unknown_wordings(slug: str, number: int, signals: list[Signal]) -> None:
+    """One stderr line per Bugbot result line the gate does not know: the
+    approver's alarm quotes it (``UNKNOWN_WORDING_EVENT``). The text is Bugbot's
+    own summary line, already on the pull request."""
+    for line in unknown_result_lines(signals):
+        key = (slug, number, line)
+        if key in _REPORTED_WORDINGS:
+            continue
+        _REPORTED_WORDINGS.add(key)
+        record = {
+            "event": UNKNOWN_WORDING_EVENT,
+            "repo": slug,
+            "pr": number,
+            "line": line[:300],
+        }
+        print(json.dumps(record), file=sys.stderr)
+
+
+def _carry(
+    slug: str,
+    pull: github.PullRef,
+    required: list[str],
+    current: list[Signal],
+    opened_at: str,
+) -> carry.Carried | None:
+    """``carry.carried_review`` with the gate's own reads; None on a failed read
+    (the gate then waits for a review, as it would without a carry)."""
+    if not carry.skipped_only(current):
+        return None
+    try:
+        return carry.carried_review(
+            github.carry_reads(slug),
+            number=pull.number,
+            head=pull.head_sha,
+            opened_at=opened_at,
+            required=required,
+            signals=current,
+        )
+    except github.GitHubError:
+        return None
 
 
 # Fold order for same-head pull requests: a red beats a pending beats a green.

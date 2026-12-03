@@ -8,6 +8,7 @@ authenticates with ``GITHUB_TOKEN``.
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import os
 import subprocess
@@ -536,7 +537,7 @@ def effective_role(data: object) -> str | None:
     """The built-in role a collaborator-permission response grants.
 
     ``role_name`` for a built-in role. A custom role's name says nothing about
-    what it grants (langfuse's maintainers hold one based on Maintain), so for
+    what it grants (one based on Maintain is still called by its own name), so for
     it the strongest flag set in ``user.permissions`` decides, which GitHub
     computes from the custom role's base. ``None`` when neither is readable.
     """
@@ -973,3 +974,193 @@ def pull_detail(slug: str, pr_number: int) -> dict | None:
             return None
         raise
     return data if isinstance(data, dict) else None
+
+
+# --- Reads for carrying a clean review over an unchanged change (carry.py) ---
+
+# Each list is read in one page; a pull request with more of either is no
+# carry (an unread head may hold a newer red review).
+PREVIOUS_HEADS_PAGE = 50
+_PREVIOUS_HEADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(last: 50, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+        totalCount
+        nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } } }
+      }
+      commits(last: 50) { totalCount nodes { commit { oid } } }
+    }
+  }
+}
+"""
+
+
+def previous_heads(slug: str, number: int, head: str) -> list[str]:
+    """``number``'s earlier heads, newest first: what each force-push replaced,
+    alternating with the pull request's own commits (a merge of the base keeps
+    the earlier head as a parent)."""
+    owner, name = slug.split("/", 1)
+    data = gh_json(
+        [
+            "graphql",
+            "-f",
+            f"query={_PREVIOUS_HEADS_QUERY}",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+        ]
+    )
+    heads = previous_heads_from(data, head)
+    if heads is None:
+        raise GitHubError(f"{slug}#{number}: no pull request in the GraphQL reply")
+    return heads
+
+
+PREVIOUS_HEADS_QUERY = _PREVIOUS_HEADS_QUERY
+
+
+def previous_heads_from(data: object, head: str) -> list[str] | None:
+    """The earlier heads in a ``PREVIOUS_HEADS_QUERY`` reply, newest first, or
+    None when the reply names no pull request. Raises ``GitHubError`` when
+    either list is longer than one page: an incomplete list proves nothing."""
+    pull = (
+        (((data or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
+        if isinstance(data, dict)
+        else None
+    )
+    if not isinstance(pull, dict):
+        return None
+    for key in ("timelineItems", "commits"):
+        total = (pull.get(key) or {}).get("totalCount")
+        if not isinstance(total, int) or total > PREVIOUS_HEADS_PAGE:
+            raise GitHubError(f"earlier heads: {key} incomplete ({total!r})")
+    forced = [
+        ((n or {}).get("beforeCommit") or {}).get("oid")
+        for n in ((pull.get("timelineItems") or {}).get("nodes") or [])
+    ]
+    commits = [
+        ((n or {}).get("commit") or {}).get("oid")
+        for n in ((pull.get("commits") or {}).get("nodes") or [])
+    ]
+
+    # Alternate the two, newest first: a reader that stops early still sees
+    # the newest heads of both kinds (a rebase's and a merge's).
+    def earlier(shas: list) -> list[str]:
+        return [
+            str(x or "").lower()
+            for x in reversed(shas)
+            if str(x or "").lower() != head.lower()
+        ]
+
+    newest = itertools.zip_longest(earlier(forced), earlier(commits))
+    mixed = [sha for pair in newest for sha in pair if sha is not None]
+    out: list[str] = []
+    for sha in mixed:
+        sha = str(sha or "").lower()
+        if sha and sha != head.lower() and sha not in out:
+            out.append(sha)
+    return out
+
+
+def bugbot_run_pulls(slug: str, sha: str) -> list[frozenset[int]]:
+    """The ``pull_requests`` numbers of every Cursor Bugbot run on ``sha``."""
+    from .reviewers import REVIEWERS
+
+    reviewer = REVIEWERS["bugbot"]
+    name = urllib.parse.quote(reviewer.check_name, safe="")
+    pages = gh_json(
+        [
+            f"repos/{slug}/commits/{urllib.parse.quote(sha, safe='')}/check-runs"
+            f"?check_name={name}&filter=all&per_page=100",
+            "--paginate",
+            "--slurp",
+        ]
+    )
+    return run_pulls_from(pages, reviewer)
+
+
+def run_pulls_from(pages: object, reviewer) -> list[frozenset[int]]:
+    """``bugbot_run_pulls`` from check-run list pages; a malformed page raises."""
+    out: list[frozenset[int]] = []
+    for page in pages if isinstance(pages, list) else [pages]:
+        runs = page.get("check_runs") if isinstance(page, dict) else None
+        if not isinstance(runs, list):
+            raise GitHubError("check runs: unexpected response")
+        for run in runs:
+            if not isinstance(run, dict):
+                raise GitHubError("check runs: unexpected entry")
+            app = run.get("app") or {}
+            if (
+                app.get("slug") != reviewer.app_slug
+                or run.get("name") != reviewer.check_name
+            ):
+                continue
+            out.append(
+                frozenset(
+                    p["number"]
+                    for p in (run.get("pull_requests") or [])
+                    if isinstance(p, dict) and isinstance(p.get("number"), int)
+                )
+            )
+    return out
+
+
+# Bugbot marks its pull request reviews; a clean one says so in this line.
+BUGBOT_REVIEW_MARK = "<!-- BUGBOT_REVIEW -->"
+BUGBOT_CLEAN_REVIEW = "Bugbot reviewed your changes and found no new issues"
+
+
+def bugbot_reviews_from(pages: object, reviewer) -> list[tuple[str, bool]]:
+    """``(submitted_at, clean)`` of each marked Bugbot review in
+    ``pulls/{n}/reviews`` pages. Anything but the clean line (findings, or a
+    findings review Bugbot later marked stale) is not clean; a malformed page
+    or a marked review without a time raises."""
+    out: list[tuple[str, bool]] = []
+    if not isinstance(pages, list):
+        raise GitHubError("pull reviews: unexpected response")
+    for page in pages:
+        if not isinstance(page, list):
+            raise GitHubError("pull reviews: unexpected response")
+        for review in page:
+            if not isinstance(review, dict):
+                raise GitHubError("pull reviews: unexpected entry")
+            user = review.get("user") or {}
+            body = review.get("body")
+            if user.get("login") != reviewer.thread_login or not isinstance(body, str):
+                continue
+            if BUGBOT_REVIEW_MARK not in body:
+                continue
+            at = review.get("submitted_at")
+            if not isinstance(at, str) or not at:
+                raise GitHubError("pull reviews: a Bugbot review without a time")
+            out.append(
+                (at, BUGBOT_CLEAN_REVIEW in body and "BUGBOT_REVIEW_STALE" not in body)
+            )
+    return out
+
+
+def bugbot_pull_reviews(slug: str, number: int) -> list[tuple[str, bool]]:
+    """``bugbot_reviews_from`` over every page of ``number``'s reviews."""
+    from .reviewers import REVIEWERS
+
+    pages = gh_json(
+        [f"repos/{slug}/pulls/{number}/reviews?per_page=100", "--paginate", "--slurp"]
+    )
+    return bugbot_reviews_from(pages, REVIEWERS["bugbot"])
+
+
+def carry_reads(slug: str):
+    """``carry.Reads`` backed by these ``gh`` reads."""
+    from .carry import Reads  # carry imports gate, which imports nothing here
+
+    return Reads(
+        signals=lambda sha: signals_for(slug, sha, all_runs=True),
+        previous_heads=lambda number, head: previous_heads(slug, number, head),
+        run_pulls=lambda sha: bugbot_run_pulls(slug, sha),
+        pull_reviews=lambda number: bugbot_pull_reviews(slug, number),
+        last_base_change=lambda number: last_base_change(slug, number),
+    )

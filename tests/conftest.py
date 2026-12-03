@@ -25,3 +25,16 @@ def _fresh_shared_commit_cache():
 @pytest.fixture(autouse=True)
 def _fresh_changed_paths_cache():
     github._changed_paths_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_carry_reads_from_github(request, mocker):
+    """The carry-over's reads never reach GitHub from a test: by default they
+    fail, so no review is carried (a test that wants one supplies its reads)."""
+    if request.module.__name__.rsplit(".", 1)[-1] in _REAL_LOOKUPS:
+        return
+
+    def unavailable(slug):
+        raise github.GitHubError("carry reads are not available in this test")
+
+    mocker.patch.object(github, "carry_reads", side_effect=unavailable)

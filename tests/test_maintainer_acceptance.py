@@ -714,7 +714,7 @@ CANCELLED = [
     "Bugbot Analysis Progress (6m 51s elapsed)\n\n"
     "✅ Gathered PR context (16s)\n✅ ❌ Run was cancelled (1s)\n\n"
     "**Result:** Bugbot run cancelled because the base branch changed and the "
-    "reviewed diff is no longer current\n\nRequest ID: 105194cd\n",
+    "reviewed diff is no longer current\n\nRequest ID: redacted\n",
     "**Result:** Bugbot run cancelled because the review request was cancelled\n",
 ]
 
@@ -863,12 +863,12 @@ def test_all_required_green_skips_a_cancelled_run_like_decide(summary):
 
 # --- Bugbot skipped a head whose change it already reviewed --------------------
 
-# LIVE 2026-12-03 (langfuse#21389 rebased onto newer main; #21347 merged main).
+# LIVE 2026-12-03 (a pull request rebased onto newer main; another merged main).
 SKIPPED = (
     "Bugbot Analysis Progress (8s elapsed)\n\n"
     "✅ Gathered PR context (8s)\n✅ No file changed since the last review (0s)\n\n"
     "**Final Result:** Bugbot skipped this commit because no file changed since "
-    "the last review.\n\nRequest ID: c04564cb-32a2-4428-b8a0-f8295e6cf30d\n"
+    "the last review.\n\nRequest ID: redacted\n"
 )
 
 
@@ -878,7 +878,7 @@ def test_a_skip_reports_no_findings():
 
 
 def test_a_skip_then_a_bugbot_run_review_is_green(mocker):
-    # #21389: the skip used to poison the commit ("history cannot be trusted"),
+    # A rebased head: the skip used to poison the commit ("history cannot be trusted"),
     # so the clean review a `bugbot run` asked for afterwards never counted.
     _setup(
         mocker,
@@ -936,6 +936,44 @@ def test_the_skip_wording_from_another_app_is_not_a_skip():
     assert is_skipped(_run("neutral", "t", SKIPPED))
 
 
+def _carry_reads(other_pull=False):
+    from aigate import carry
+
+    old = "a" * 40
+    return carry.Reads(
+        signals=lambda sha: (
+            [_run(SUCCESS, "2026-12-03T09:00:00Z")] if sha == old else []
+        ),
+        previous_heads=lambda number, head: [old],
+        run_pulls=lambda sha: [frozenset({9})] if other_pull else [frozenset()],
+        last_base_change=lambda number: None,
+        pull_reviews=lambda number: [],
+    )
+
+
+def test_a_skipped_head_carries_the_clean_review_bugbot_skipped_against(mocker):
+    # A rebase or a merge of the base left the change as Bugbot last reviewed
+    # it: the earlier head's clean review stands in (aigate.carry).
+    post = _setup(mocker, [])
+    skip = _run("neutral", "2026-12-03T09:50:07Z", SKIPPED)
+    _latest_and_history(mocker, [skip], [skip])
+    mocker.patch.object(github, "carry_reads", return_value=_carry_reads())
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[4] == "success"
+    assert "which it carries" in post.call_args.args[6]
+
+
+def test_a_skipped_head_reviewed_for_another_pull_request_still_waits(mocker):
+    post = _setup(mocker, [])
+    skip = _run("neutral", "2026-12-03T09:50:07Z", SKIPPED)
+    _latest_and_history(mocker, [skip], [skip])
+    mocker.patch.object(
+        github, "carry_reads", return_value=_carry_reads(other_pull=True)
+    )
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[4] != "success"
+
+
 def test_review_signals_reads_every_run_only_behind_a_cancel(mocker):
     clean = _run(SUCCESS, "2026-11-27T05:00:00Z")
     cancel = _run("neutral", "2026-11-27T05:46:00Z", CANCELLED[0])
@@ -956,3 +994,16 @@ def test_review_signals_reads_every_run_only_behind_a_cancel(mocker):
     )
     assert github.review_signals("o/r", "a" * 40) == [clean]
     assert calls == [False]
+
+
+def test_an_unknown_wording_hidden_by_a_clean_re_run_is_still_reported(mocker, capsys):
+    # Bugbot: the latest-only listing shows only the clean re-run; the unknown
+    # run in the history keeps the gate red, so it is the one to report.
+    cli._REPORTED_WORDINGS.clear()
+    _setup(mocker, [], _thread(resolved_by="maintainer", replies=["maintainer"]))
+    unknown = _run("neutral", "2026-11-27T01:13:00Z", "Bugbot Review")
+    clean = _run(SUCCESS, "2026-11-27T05:46:00Z")
+    _latest_and_history(mocker, [clean], [unknown, clean])
+    assert cli.main(["gate"]) == 1
+    assert "AI review history cannot be trusted" in _gate_comment()
+    assert '"event": "bugbot-unknown-wording"' in capsys.readouterr().err

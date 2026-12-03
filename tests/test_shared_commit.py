@@ -1,7 +1,7 @@
 """``other_pulls_containing``: which other pull requests a head commit is part of.
 
-langfuse/langfuse#20804 (2026-11-25) was refused as "also part of #20794"
-although #20794 is stacked ON TOP of it: GitHub's ``commits/{sha}/pulls``
+A pull request was refused (2026-11-25) as "also part of" another one that
+is stacked ON TOP of it: GitHub's ``commits/{sha}/pulls``
 also lists a pull request whose base branch ends at the commit. Only one that
 contains the commit (as its head, or in its own commit list) counts.
 """
@@ -14,7 +14,7 @@ from aigate import github
 
 # conftest.py stubs it for every test; these test the real one.
 other_pulls_containing = github.other_pulls_containing
-SLUG = "langfuse/langfuse"
+SLUG = "o/r"
 SHA = "c" * 40
 
 
@@ -54,7 +54,7 @@ def _wire(mocker, associated: list, hits: list, commits: dict):
 
 
 def test_a_pr_stacked_on_top_is_not_counted(mocker):
-    # #20794's base branch ends at SHA; its own commits do not include it.
+    # The stacked pull request's base branch ends at SHA; its own commits do not include it.
     _wire(
         mocker,
         associated=[_pr(20804, SHA), _pr(20794, "d" * 40, base_sha=SHA)],

@@ -133,6 +133,8 @@ FIX_FINDINGS_STEP = (
 #                                                     (2026-12-03)
 #   **Final Result:** Bugbot skipped this commit because no file changed since
 #     the last review.                                (one line, 2026-12-03)
+#   **Final Result:** Bugbot reused Local Bugbot review - no issues found! ✅
+#                                                     (2026-12-03)
 # Anything else is not understood.
 _RESULT_LINE = re.compile(r"^[ \t]*\*\*(Final Result|Result):\*\*[ \t]*(.*?)[ \t]*$")
 _CARRIED = r"(?: [0-9]+ previously reported issues? remains? unresolved\.)?"
@@ -146,9 +148,17 @@ _NONE_LINE = re.compile(
 # base that leaves it unchanged, it skips the new head (neutral) and never
 # reviews it by itself. A skip reviewed nothing, like a cancel: it is no
 # review of this commit, never findings, and never poisons the commit's
-# history, so a ``bugbot run`` review afterwards decides (#21389, #21347).
+# history, so a ``bugbot run`` review afterwards decides.
 _SKIP_LINE = re.compile(
     r"Bugbot skipped this commit because no file changed since the last review\.?"
+)
+# A local ``/review-bugbot`` run (in the author's own Cursor session) of the
+# same diff: Bugbot reposts its verdict as ``neutral`` and does not review the
+# commit, and ``bugbot run`` reposts it again. The local run is not Bugbot's
+# own review, so it is no review here, and not a skip: Bugbot did not say the
+# change is the one it last reviewed, so nothing is carried (aigate.carry).
+_LOCAL_LINE = re.compile(
+    r"Bugbot reused Local Bugbot review - no issues found(?:\.|! ✅)"
 )
 # "a new commit was pushed to the PR": live 2026-12-01 (a push 15 s into the
 # review). Unknown, it poisoned that commit's history: a force-push back to it
@@ -163,8 +173,8 @@ _CANCEL_LINE = re.compile(
 @dataclass(frozen=True)
 class BugbotResult:
     """What a Bugbot run's summary says: ``kind`` is ``found`` (``count`` new
-    findings), ``none`` (no new ones), ``cancelled`` or ``skipped`` (no
-    review, ``NO_REVIEW``) or ``unknown``."""
+    findings), ``none`` (no new ones), ``cancelled``, ``skipped`` or ``local``
+    (no review, ``NO_REVIEW``) or ``unknown``."""
 
     kind: str
     count: int = 0
@@ -186,13 +196,45 @@ def bugbot_result(summary: str | None) -> BugbotResult:
             return BugbotResult("none")
         if _SKIP_LINE.fullmatch(text):
             return BugbotResult("skipped")
+        if _LOCAL_LINE.fullmatch(text):
+            return BugbotResult("local")
     elif _CANCEL_LINE.fullmatch(text):
         return BugbotResult("cancelled")
     return BugbotResult("unknown")
 
 
+# The log event for a Bugbot run in a wording the gate does not know
+# (unknown_result_lines). The approver's alarm counts it and quotes the line
+# (alarm_catalog.UNKNOWN_WORDING), so a reworded sentence is added the same
+# day, not found from a stuck pull request.
+UNKNOWN_WORDING_EVENT = "bugbot-unknown-wording"
+
+
+def unknown_result_lines(signals: list[Signal]) -> list[str]:
+    """The distinct result lines of finished Bugbot runs that ``bugbot_result``
+    does not know, as Bugbot wrote them (``(no result line)`` when there is
+    none). Such a run is never green or a no-review: it counts as what its
+    conclusion says, so a new wording fails closed, and this says which."""
+    out: list[str] = []
+    for s in signals:
+        if not is_reviewer_run(s, REVIEWERS["bugbot"]) or not s.completed_at:
+            continue
+        if (
+            s.conclusion in (None, PENDING)
+            or bugbot_result(s.summary).kind != "unknown"
+        ):
+            continue
+        last = "(no result line)"
+        for line in (s.summary or "").splitlines():
+            if _RESULT_LINE.match(line):
+                last = line.strip()
+        if last not in out:
+            out.append(last)
+    return out
+
+
 # Result kinds of a run that reviewed nothing.
-NO_REVIEW = frozenset({"cancelled", "skipped"})
+NO_REVIEW = frozenset({"cancelled", "skipped", "local"})
 
 
 def is_no_review(signal: Signal) -> bool:
@@ -213,6 +255,21 @@ def is_skipped(signal: Signal) -> bool:
     """Whether the run is a Bugbot skip: the change is unchanged since its last
     review, so it will not review this commit unless asked (``bugbot run``)."""
     return is_no_review(signal) and bugbot_result(signal.summary).kind == "skipped"
+
+
+def is_local_reuse(signal: Signal) -> bool:
+    """Whether the run reposts a local ``/review-bugbot`` verdict: no review by
+    Bugbot itself, and one that ``bugbot run`` does not replace."""
+    return is_no_review(signal) and bugbot_result(signal.summary).kind == "local"
+
+
+LOCAL_REUSE_STEPS = (
+    "Push a small real change: Bugbot then sees a new diff and reviews it itself "
+    "(a rebase that leaves the diff the same does not help).",
+    "Or ask a human with write access who is not the PR author to approve this "
+    "exact commit, then comment `/ai-gate check`. Their approval stands in for "
+    "the AI review.",
+)
 
 
 def is_reviewer_run(signal: Signal, reviewer: Reviewer) -> bool:
@@ -276,6 +333,7 @@ def decide(
     failed: list[str] = []
     failed_labels: list[str] = []
     found_issues = False
+    local_reuse = False
     findings_on_head = False
     only_findings = True
 
@@ -284,7 +342,19 @@ def decide(
         # A run cancelled before it reviewed, or a skip, is no review at all.
         mine = [s for s in signals if is_reviewer_run(s, rv) and not is_no_review(s)]
         if not mine:
-            if any(is_reviewer_run(s, rv) and is_skipped(s) for s in signals):
+            if any(is_reviewer_run(s, rv) and is_local_reuse(s) for s in signals):
+                # It will not change by itself, and ``bugbot run`` reposts the
+                # same local verdict: red, with the ways out.
+                failed.append(
+                    f"{rv.label} reused a local `/review-bugbot` run of this diff "
+                    f"instead of reviewing the commit. The gate counts only "
+                    f"{rv.label}'s own review, and `{BUGBOT_RERUN_COMMENT}` reposts "
+                    f"the local one."
+                )
+                failed_labels.append(rv.label)
+                local_reuse = True
+                only_findings = False
+            elif any(is_reviewer_run(s, rv) and is_skipped(s) for s in signals):
                 waiting.append(
                     f"{rv.label} skipped this commit: the pull request's change is "
                     f"the same as when it last reviewed (a rebase or a merge of the "
@@ -329,7 +399,9 @@ def decide(
         # ``failure`` is Bugbot's fail-on-unresolved findings verdict, so it
         # gets the findings guidance too, never "ask for a fresh review" (a
         # re-run on the same commit does not clear findings).
-        if found_issues or only_findings:
+        if local_reuse:
+            steps = list(LOCAL_REUSE_STEPS)
+        elif found_issues or only_findings:
             steps = [FIX_FINDINGS_STEP]
         else:
             steps = [
@@ -339,9 +411,13 @@ def decide(
         return Decision(
             outcome=FAILURE,
             title=(
-                f"{failed_labels[0]} found issues"
-                if found_issues and len(failed_labels) == 1
-                else "AI review not clean"
+                f"{failed_labels[0]} reused a local review"
+                if local_reuse and len(failed_labels) == 1
+                else (
+                    f"{failed_labels[0]} found issues"
+                    if found_issues and len(failed_labels) == 1
+                    else "AI review not clean"
+                )
             ),
             summary=_summary(failed, passed, steps),
             findings_on_head=findings_on_head,

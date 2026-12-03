@@ -14,7 +14,7 @@ LIVE = {
         "✅ Gathered PR context (3s)\n✅ Completed bug detection (7m 59s)\n"
         "✅ Posted analysis results (4s)\n\n"
         "**Final Result:** Bugbot completed review and found 1 potential issue.\n\n"
-        "Request ID: a1c06836-07ff-4fc9-8142-273ca524882c\n",
+        "Request ID: redacted\n",
         BugbotResult("found", 1),
     ),
     "found two": (
@@ -37,7 +37,7 @@ LIVE = {
         "✅ Posted analysis results (4s)\n\n"
         "**Final Result:** Bugbot completed review - no new issues found. "
         "1 previously reported issue remain unresolved.\n\n"
-        "Request ID: 89995c9f-a179-42e3-b05a-f0247809760c\n",
+        "Request ID: redacted\n",
         BugbotResult("none"),
     ),
     "cancelled, base changed": (
@@ -45,7 +45,7 @@ LIVE = {
         "✅ Gathered PR context (16s)\n✅ ❌ Run was cancelled (1s)\n\n"
         "**Result:** Bugbot run cancelled because the base branch changed and the "
         "reviewed diff is no longer current\n\n"
-        "Request ID: 105194cd-8c67-4152-b65f-b681d22e93e4\n",
+        "Request ID: redacted\n",
         BugbotResult("cancelled"),
     ),
     # LIVE 2026-12-01: a push 15 s into the review.
@@ -57,24 +57,24 @@ LIVE = {
         "**Result:** Bugbot run cancelled because the review request was cancelled\n",
         BugbotResult("cancelled"),
     ),
-    # LIVE 2026-12-03, langfuse#21389 a354a1cc (a `bugbot run` review).
+    # LIVE 2026-12-03 (a `bugbot run` review of a rebased head).
     "none, exclaimed": (
         "Bugbot Analysis Progress (3m 20s elapsed)\n\n"
         "✅ Gathered PR context (9s)\n✅ Completed bug detection (3m 9s)\n"
         "✅ Posted analysis results (2s)\n\n"
         "**Final Result:** Bugbot completed review - no issues found! ✅\n\n"
-        "Request ID: 7880f24e-0e25-413c-ad91-d68a25d3e271\n",
+        "Request ID: redacted\n",
         BugbotResult("none"),
     ),
-    # LIVE 2026-12-03, langfuse#21389 a354a1cc: a rebase onto newer main
-    # (#21347: a merge of main) left the pull request's change as it was.
+    # LIVE 2026-12-03: a rebase onto newer main (or a merge of main) left the
+    # pull request's change as it was.
     "skipped, nothing changed": (
         "Bugbot Analysis Progress (8s elapsed)\n\n"
         "✅ Gathered PR context (8s)\n"
         "✅ No file changed since the last review (0s)\n\n"
         "**Final Result:** Bugbot skipped this commit because no file changed "
         "since the last review.\n\n"
-        "Request ID: c04564cb-32a2-4428-b8a0-f8295e6cf30d\n",
+        "Request ID: redacted\n",
         BugbotResult("skipped"),
     ),
 }

@@ -1,1 +1,1 @@
-{"permission":"write","role_name":"maintain-advisories","user":{"login":"nkabardin","permissions":{"admin":false,"maintain":true,"pull":true,"push":true,"triage":true},"type":"User"}}
+{"permission": "write", "role_name": "custom-maintain", "user": {"login": "maintainer", "permissions": {"admin": false, "maintain": true, "pull": true, "push": true, "triage": true}, "type": "User"}}
