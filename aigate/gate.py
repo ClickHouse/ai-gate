@@ -153,10 +153,12 @@ _SKIP_LINE = re.compile(
     r"Bugbot skipped this commit because no file changed since the last review\.?"
 )
 # A local ``/review-bugbot`` run (in the author's own Cursor session) of the
-# same diff: Bugbot reposts its verdict as ``neutral`` and does not review the
-# commit, and ``bugbot run`` reposts it again. The local run is not Bugbot's
-# own review, so it is no review here, and not a skip: Bugbot did not say the
-# change is the one it last reviewed, so nothing is carried (aigate.carry).
+# same diff: Bugbot reposts its verdict on the commit as ``neutral`` instead of
+# reviewing it, and ``bugbot run`` reposts it again. A clean one counts as a
+# clean Bugbot review (``is_clean``): Cursor's App posts it and matches it to
+# this exact diff. The local run's model and settings are the author's, and
+# they can repeat it; that is accepted (2026-12-03). Only this clean wording
+# counts; any other local result is not understood, so not clean.
 _LOCAL_LINE = re.compile(
     r"Bugbot reused Local Bugbot review - no issues found(?:\.|! ✅)"
 )
@@ -234,7 +236,7 @@ def unknown_result_lines(signals: list[Signal]) -> list[str]:
 
 
 # Result kinds of a run that reviewed nothing.
-NO_REVIEW = frozenset({"cancelled", "skipped", "local"})
+NO_REVIEW = frozenset({"cancelled", "skipped"})
 
 
 def is_no_review(signal: Signal) -> bool:
@@ -258,18 +260,18 @@ def is_skipped(signal: Signal) -> bool:
 
 
 def is_local_reuse(signal: Signal) -> bool:
-    """Whether the run reposts a local ``/review-bugbot`` verdict: no review by
-    Bugbot itself, and one that ``bugbot run`` does not replace."""
-    return is_no_review(signal) and bugbot_result(signal.summary).kind == "local"
+    """Whether the run reposts a clean local ``/review-bugbot`` verdict."""
+    return (
+        is_reviewer_run(signal, REVIEWERS["bugbot"])
+        and bool(signal.summary)
+        and bugbot_result(signal.summary).kind == "local"
+    )
 
 
-LOCAL_REUSE_STEPS = (
-    "Push a small real change: Bugbot then sees a new diff and reviews it itself "
-    "(a rebase that leaves the diff the same does not help).",
-    "Or ask a human with write access who is not the PR author to approve this "
-    "exact commit, then comment `/ai-gate check`. Their approval stands in for "
-    "the AI review.",
-)
+def is_clean(signal: Signal) -> bool:
+    """Whether a reviewer's run is a clean pass: ``success``, or Bugbot
+    reposting a clean local review of this diff (``neutral`` on GitHub)."""
+    return signal.conclusion == SUCCESS or is_local_reuse(signal)
 
 
 def is_reviewer_run(signal: Signal, reviewer: Reviewer) -> bool:
@@ -309,7 +311,7 @@ def all_required_green(
             waiting.append(f"{rv.label} (missing)")
         elif any(s.conclusion == PENDING for s in mine):
             waiting.append(f"{rv.label} (pending)")
-        elif (latest := _latest(mine)).conclusion != SUCCESS:
+        elif not is_clean(latest := _latest(mine)):
             waiting.append(f"{rv.label} ({latest.conclusion or 'unknown'})")
     return not waiting, waiting
 
@@ -333,7 +335,6 @@ def decide(
     failed: list[str] = []
     failed_labels: list[str] = []
     found_issues = False
-    local_reuse = False
     findings_on_head = False
     only_findings = True
 
@@ -342,19 +343,7 @@ def decide(
         # A run cancelled before it reviewed, or a skip, is no review at all.
         mine = [s for s in signals if is_reviewer_run(s, rv) and not is_no_review(s)]
         if not mine:
-            if any(is_reviewer_run(s, rv) and is_local_reuse(s) for s in signals):
-                # It will not change by itself, and ``bugbot run`` reposts the
-                # same local verdict: red, with the ways out.
-                failed.append(
-                    f"{rv.label} reused a local `/review-bugbot` run of this diff "
-                    f"instead of reviewing the commit. The gate counts only "
-                    f"{rv.label}'s own review, and `{BUGBOT_RERUN_COMMENT}` reposts "
-                    f"the local one."
-                )
-                failed_labels.append(rv.label)
-                local_reuse = True
-                only_findings = False
-            elif any(is_reviewer_run(s, rv) and is_skipped(s) for s in signals):
+            if any(is_reviewer_run(s, rv) and is_skipped(s) for s in signals):
                 waiting.append(
                     f"{rv.label} skipped this commit: the pull request's change is "
                     f"the same as when it last reviewed (a rebase or a merge of the "
@@ -375,14 +364,21 @@ def decide(
         # Findings are threads: only a reviewer that posts them has any. A
         # conclusion-only reviewer's red is its verdict, nothing to accept.
         findings_on_head = findings_on_head or (
-            rv.has_threads and any(s.conclusion in ("neutral", "failure") for s in mine)
+            rv.has_threads
+            and any(
+                s.conclusion in ("neutral", "failure") and not is_clean(s) for s in mine
+            )
         )
         if any(s.conclusion == PENDING for s in mine):
             # A review still running on this commit decides; an earlier
             # result must not pass in the meantime.
             waiting.append(f"{rv.label} is still reviewing this commit.")
-        elif latest.conclusion == SUCCESS:
-            passed.append(rv.label)
+        elif is_clean(latest):
+            passed.append(
+                f"{rv.label} (a local /review-bugbot run of this diff)"
+                if is_local_reuse(latest)
+                else rv.label
+            )
         else:
             raw = latest.conclusion or "unknown"
             meaning = _CONCLUSION_MEANING.get(raw, "did not give a clean pass")
@@ -399,9 +395,7 @@ def decide(
         # ``failure`` is Bugbot's fail-on-unresolved findings verdict, so it
         # gets the findings guidance too, never "ask for a fresh review" (a
         # re-run on the same commit does not clear findings).
-        if local_reuse:
-            steps = list(LOCAL_REUSE_STEPS)
-        elif found_issues or only_findings:
+        if found_issues or only_findings:
             steps = [FIX_FINDINGS_STEP]
         else:
             steps = [
@@ -411,13 +405,9 @@ def decide(
         return Decision(
             outcome=FAILURE,
             title=(
-                f"{failed_labels[0]} reused a local review"
-                if local_reuse and len(failed_labels) == 1
-                else (
-                    f"{failed_labels[0]} found issues"
-                    if found_issues and len(failed_labels) == 1
-                    else "AI review not clean"
-                )
+                f"{failed_labels[0]} found issues"
+                if found_issues and len(failed_labels) == 1
+                else "AI review not clean"
             ),
             summary=_summary(failed, passed, steps),
             findings_on_head=findings_on_head,

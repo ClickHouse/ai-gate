@@ -11,6 +11,7 @@ import base64
 import itertools
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.parse
@@ -1112,6 +1113,12 @@ def run_pulls_from(pages: object, reviewer) -> list[frozenset[int]]:
 # Bugbot marks its pull request reviews; a clean one says so in this line.
 BUGBOT_REVIEW_MARK = "<!-- BUGBOT_REVIEW -->"
 BUGBOT_CLEAN_REVIEW = "Bugbot reviewed your changes and found no new issues"
+# A clean local /review-bugbot run Bugbot reused instead of reviewing.
+BUGBOT_CLEAN_LOCAL_REVIEW = re.compile(
+    r"^Current version of PR was reviewed by /review-bugbot on [^\n]*\. "
+    r"It flagged 0 findings\.$",
+    re.M,
+)
 
 
 def bugbot_reviews_from(pages: object, reviewer) -> list[tuple[str, bool]]:
@@ -1138,7 +1145,14 @@ def bugbot_reviews_from(pages: object, reviewer) -> list[tuple[str, bool]]:
             if not isinstance(at, str) or not at:
                 raise GitHubError("pull reviews: a Bugbot review without a time")
             out.append(
-                (at, BUGBOT_CLEAN_REVIEW in body and "BUGBOT_REVIEW_STALE" not in body)
+                (
+                    at,
+                    (
+                        BUGBOT_CLEAN_REVIEW in body
+                        or bool(BUGBOT_CLEAN_LOCAL_REVIEW.search(body))
+                    )
+                    and "BUGBOT_REVIEW_STALE" not in body,
+                )
             )
     return out
 

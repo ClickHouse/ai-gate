@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from aigate import carry
 from aigate.gate import (
     FAILURE,
@@ -10,6 +12,7 @@ from aigate.gate import (
     all_required_green,
     bugbot_result,
     decide,
+    is_clean,
     is_local_reuse,
     is_no_review,
     is_skipped,
@@ -38,19 +41,77 @@ def _run(conclusion, at, summary):
     )
 
 
-def test_a_local_reuse_is_no_review_and_no_skip():
+def test_a_clean_local_reuse_is_a_clean_review_not_a_skip():
     run = _run("neutral", "2026-12-03T13:44:08Z", LOCAL)
     assert bugbot_result(LOCAL).kind == "local"
-    assert is_local_reuse(run) and is_no_review(run) and not is_skipped(run)
+    assert is_local_reuse(run) and is_clean(run)
+    assert not is_no_review(run) and not is_skipped(run)
 
 
-def test_a_local_reuse_is_red_with_the_ways_out_not_found_issues():
+def test_a_clean_local_reuse_passes_the_gate():
+    # 2026-12-03, owner decision: a clean local /review-bugbot run counts.
     d = decide(["bugbot"], [_run("neutral", "2026-12-03T13:44:08Z", LOCAL)])
-    assert d.outcome == FAILURE
-    assert d.title == "Cursor Bugbot reused a local review"
-    assert "found issues" not in d.title and "/review-bugbot" in d.summary
-    assert "Push a small real change" in d.summary and "/ai-gate check" in d.summary
-    assert not d.findings_on_head and not d.findings_only
+    assert d.outcome == SUCCESS
+    assert "local /review-bugbot" in d.summary
+    assert not d.findings_on_head
+
+
+def test_the_approver_takes_a_clean_local_reuse_as_green():
+    ok, waiting = all_required_green(
+        ["bugbot"], [_run("neutral", "2026-12-03T13:44:08Z", LOCAL)]
+    )
+    assert ok and waiting == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Any other local result is not understood, so never clean.
+        "**Final Result:** Bugbot reused Local Bugbot review and found 2 potential issues.",
+        "**Final Result:** Bugbot reused Local Bugbot review - no issues found!",
+        "**Final Result:** Bugbot reused Local Bugbot review",
+        "**Final Result:** Bugbot reused Local Bugbot review - no issues found! ✅ but",
+    ],
+)
+def test_only_the_exact_clean_local_sentence_counts(line):
+    run = _run("neutral", "2026-12-03T13:44:08Z", line + "\n")
+    assert not is_clean(run) and not is_local_reuse(run)
+    assert decide(["bugbot"], [run]).outcome == FAILURE
+
+
+def test_the_clean_local_line_must_be_the_last_result_line():
+    # An earlier clean local line, then a red result: the last one decides.
+    summary = (
+        LOCAL
+        + "**Final Result:** Bugbot completed review and found 1 potential issue.\n"
+    )
+    run = _run("neutral", "2026-12-03T13:44:08Z", summary)
+    assert not is_clean(run) and decide(["bugbot"], [run]).outcome == FAILURE
+
+
+def test_another_apps_run_in_the_same_words_is_not_bugbot():
+    run = Signal(
+        app_slug="someone",
+        name="Cursor Bugbot",
+        conclusion="neutral",
+        started_at="t",
+        completed_at="t",
+        summary=LOCAL,
+    )
+    assert not is_clean(run) and not is_local_reuse(run)
+
+
+def test_a_newer_red_server_review_beats_an_older_clean_local_one():
+    runs = [
+        _run("neutral", "2026-12-03T13:44:08Z", LOCAL),
+        _run(
+            "neutral",
+            "2026-12-03T14:10:00Z",
+            "**Final Result:** Bugbot completed review and found 1 potential issue.\n",
+        ),
+    ]
+    assert decide(["bugbot"], runs).outcome == FAILURE
+    assert all_required_green(["bugbot"], runs)[0] is False
 
 
 def test_a_server_review_after_a_local_reuse_decides():
@@ -62,16 +123,38 @@ def test_a_server_review_after_a_local_reuse_decides():
     assert all_required_green(["bugbot"], runs)[0] is True
 
 
-def test_the_approver_does_not_take_a_local_reuse_as_green():
-    ok, waiting = all_required_green(
-        ["bugbot"], [_run("neutral", "2026-12-03T13:44:08Z", LOCAL)]
-    )
-    assert not ok and waiting == ["Cursor Bugbot (missing)"]
-
-
-def test_a_local_reuse_never_carries_an_earlier_review():
-    # The carry answers Bugbot's skip ("no file changed"), not a local verdict.
+def test_a_local_reuse_on_the_head_is_not_a_skip_to_carry_over():
+    # The carry answers Bugbot's skip ("no file changed"); a clean local
+    # reuse is a review in its own right.
     assert not carry.skipped_only([_run("neutral", "2026-12-03T13:44:08Z", LOCAL)])
+
+
+def test_a_clean_local_review_on_an_earlier_head_can_be_carried():
+    head, old = "h" * 40, "a" * 40
+    reads = carry.Reads(
+        signals=lambda sha: (
+            [_run("neutral", "2026-12-03T09:00:00Z", LOCAL)] if sha == old else []
+        ),
+        previous_heads=lambda number, h: [old],
+        run_pulls=lambda sha: [frozenset({7})],
+        last_base_change=lambda number: None,
+        pull_reviews=lambda number: [("2026-12-03T09:00:05Z", True)],
+    )
+    skip = _run(
+        "neutral",
+        "2026-12-03T10:00:00Z",
+        "**Final Result:** Bugbot skipped this commit because no file changed "
+        "since the last review.\n",
+    )
+    got = carry.carried_review(
+        reads,
+        number=7,
+        head=head,
+        opened_at="2026-12-03T08:00:00Z",
+        required=["bugbot"],
+        signals=[skip],
+    )
+    assert got is not None and got.from_head == old
 
 
 def test_a_local_reuse_reports_no_findings_in_the_history():
@@ -145,3 +228,31 @@ def test_the_gate_prints_one_event_line_per_sentence(capsys):
             "line": "**Final Result:** Bugbot finished: nothing to report.",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "body,clean",
+    [
+        (
+            "<!-- BUGBOT_REVIEW -->\nCurrent version of PR was reviewed by "
+            "/review-bugbot on Dec 2, 18:27 GMT+1. It flagged 0 findings.\n\n"
+            "<sup>Bugbot on commit `77debf5` is skipped.</sup>",
+            True,
+        ),
+        (
+            "<!-- BUGBOT_REVIEW -->\nCurrent version of PR was reviewed by "
+            "/review-bugbot on Dec 2, 18:27 GMT+1. It flagged 2 findings.",
+            False,
+        ),
+        (
+            "<!-- BUGBOT_REVIEW -->\nSomething else. It flagged 0 findings.",
+            False,
+        ),
+    ],
+)
+def test_bugbots_pull_request_review_of_a_local_run(body, clean):
+    from aigate import github
+    from aigate.reviewers import REVIEWERS
+
+    review = {"user": {"login": "cursor[bot]"}, "body": body, "submitted_at": "t"}
+    assert github.bugbot_reviews_from([[review]], REVIEWERS["bugbot"]) == [("t", clean)]

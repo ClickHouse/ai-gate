@@ -52,7 +52,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .gate import SUCCESS, Signal, is_no_review, is_reviewer_run, is_skipped
+from .gate import SUCCESS, Signal, is_clean, is_no_review, is_reviewer_run, is_skipped
 from .reviewers import REVIEWERS
 
 # Earlier heads read; a pull request with more is no carry. Every earlier
@@ -161,7 +161,7 @@ def carried_review(
     # so an older clean head never stands in for a newer red one.
     sha, _ = max(before, key=lambda r: max(str(s.started_at or "") for s in r[1]))
     reviews = dict(reviewed)[sha]
-    if any(s.conclusion != SUCCESS or not s.completed_at for s in reviews):
+    if any(not is_clean(s) or not s.completed_at for s in reviews):
         return None
     # Nor may any head hold a red (or unfinished) review from after the chosen
     # head was first reviewed: a re-run of an old clean head must not make it
@@ -169,7 +169,7 @@ def carried_review(
     first = min(str(s.started_at or "") for s in reviews)
     for other, runs in reviewed:
         if other != sha and any(
-            (s.conclusion != SUCCESS or not s.completed_at)
+            (not is_clean(s) or not s.completed_at)
             and (not s.started_at or str(s.started_at) >= first)
             for s in runs
         ):
