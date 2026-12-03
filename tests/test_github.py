@@ -410,3 +410,51 @@ def test_review_threads_a_first_page_without_a_thread_list_is_refused(
     )
     with pytest.raises(github.GitHubError):
         github.review_threads("o/r", 5)
+
+
+# --- a custom role counts as the built-in role it grants ---------------------
+
+_PERMISSION_FIXTURE = (
+    __import__("pathlib").Path(__file__).parent
+    / "fixtures"
+    / "collaborator_permission_custom_maintain_live.json"
+)
+
+
+def test_a_custom_role_based_on_maintain_is_maintain(mocker):
+    # LIVE 2026-12-03: role_name is the custom role's name and the legacy
+    # permission folds it to write; user.permissions carries what it grants.
+    payload = json.loads(_PERMISSION_FIXTURE.read_text())
+    assert (payload["role_name"], payload["permission"]) == (
+        "maintain-advisories",
+        "write",
+    )
+    mocker.patch.object(github, "gh_json", return_value=payload)
+    assert github.repo_role_name("o/r", "nkabardin") == "maintain"
+
+
+@pytest.mark.parametrize(
+    "payload,role",
+    [
+        ({"role_name": "maintain"}, "maintain"),
+        ({"role_name": "Admin"}, "admin"),
+        # A built-in role_name is taken as is, whatever the flags say.
+        ({"role_name": "write", "user": {"permissions": {"maintain": True}}}, "write"),
+        (
+            {"role_name": "custom", "user": {"permissions": {"push": True}}},
+            "write",
+        ),
+        ({"role_name": "custom", "user": {"permissions": {"triage": True}}}, "triage"),
+        # A custom name with no readable flags is no role: never maintain.
+        ({"role_name": "custom"}, None),
+        ({"role_name": "custom", "user": {"permissions": "maintain"}}, None),
+        ({"role_name": "maintain-everything", "user": {"permissions": {}}}, None),
+        # Malformed: no role, never an exception.
+        ({"role_name": "custom", "user": "maintain"}, None),
+        ({"role_name": "custom", "user": ["maintain"]}, None),
+        ({"role_name": "custom", "user": {"permissions": {"maintain": "true"}}}, None),
+        (None, None),
+    ],
+)
+def test_effective_role(payload, role):
+    assert github.effective_role(payload) == role

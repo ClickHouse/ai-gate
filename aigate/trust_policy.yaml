@@ -113,9 +113,10 @@ approver:
     - { glob: "**/.cursorrules", why: "AI reviewer instructions" }
     - { glob: "**/BUGBOT.md", why: "AI reviewer instructions" }
 
-  # Repository roles (`role_name`) that count for `maintainer_author`. A
-  # custom role never does, whatever it is based on: its name says nothing the
-  # approver can check.
+  # Repository roles that count for `maintainer_author`. A custom role counts
+  # as the built-in role it grants (`aigate.github.effective_role`: GitHub's
+  # `user.permissions` flags, computed from the custom role's base), never by
+  # its name.
   maintainer_roles: [maintain, admin]
 
   # Pull requests from a fork. The approver never approves one on its own. With

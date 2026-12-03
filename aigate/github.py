@@ -520,15 +520,50 @@ def repo_role(slug: str, login: str) -> str | None:
     return data.get("permission") if isinstance(data, dict) else None
 
 
+# Built-in repository roles, strongest first, keyed by the ``user.permissions``
+# flag GitHub sets for them on the collaborator-permission endpoint.
+_ROLE_BY_PERMISSION = (
+    ("admin", "admin"),
+    ("maintain", "maintain"),
+    ("push", "write"),
+    ("triage", "triage"),
+    ("pull", "read"),
+)
+BUILT_IN_ROLES = frozenset(role for _, role in _ROLE_BY_PERMISSION)
+
+
+def effective_role(data: object) -> str | None:
+    """The built-in role a collaborator-permission response grants.
+
+    ``role_name`` for a built-in role. A custom role's name says nothing about
+    what it grants (langfuse's maintainers hold one based on Maintain), so for
+    it the strongest flag set in ``user.permissions`` decides, which GitHub
+    computes from the custom role's base. ``None`` when neither is readable.
+    """
+    if not isinstance(data, dict):
+        return None
+    role = data.get("role_name")
+    role = role.lower() if isinstance(role, str) and role else None
+    if role in BUILT_IN_ROLES:
+        return role
+    user = data.get("user")
+    perms = user.get("permissions") if isinstance(user, dict) else None
+    if isinstance(perms, dict):
+        for flag, built_in in _ROLE_BY_PERMISSION:
+            if perms.get(flag) is True:
+                return built_in
+    return None
+
+
 def repo_role_name(slug: str, login: str) -> str | None:
-    """Return ``login``'s role on the repository: ``admin``, ``maintain``,
-    ``write``, ``triage``, ``read`` or a custom role's name.
+    """Return the built-in role ``login`` holds on the repository: ``admin``,
+    ``maintain``, ``write``, ``triage`` or ``read`` (``effective_role``: a
+    custom role counts as what it grants).
 
     Unlike :func:`repo_role`, ``maintain`` stays distinct from ``write``.
     Returns ``None`` when GitHub reports no role.
     """
-    data = gh_json([f"repos/{slug}/collaborators/{login}/permission"])
-    return data.get("role_name") if isinstance(data, dict) else None
+    return effective_role(gh_json([f"repos/{slug}/collaborators/{login}/permission"]))
 
 
 def _normalise_check_run(conclusion: str | None, status: str | None) -> str | None:
