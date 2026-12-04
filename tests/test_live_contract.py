@@ -5,6 +5,8 @@ GraphQL returns the ``cursor[bot]`` reviewer as ``cursor`` under
 
 * ``test_live_fixture_*`` parse ``fixtures/review_threads_live.json``, captured
   from a real pull request, with no network.
+* ``test_live_previous_heads_*`` pin the paged earlier-heads reply
+  (``fixtures/previous_heads_pages_live.json``) the rebase carry-over reads.
 * ``test_live_smoke`` calls the real API only when ``AIGATE_LIVE_PR`` is set:
       AIGATE_LIVE_PR=owner/repo#123 pytest -k live_smoke
 """
@@ -100,3 +102,45 @@ def test_live_check_runs_fixture_parses_to_signals(mocker):
     assert not any(
         is_reviewer_run(s, REVIEWERS["bugbot"]) for s in signals if s.name == "test"
     )
+
+
+def test_live_previous_heads_fixture_pages_backwards() -> None:
+    # Two replies shaped exactly as GitHub answered PREVIOUS_HEADS_QUERY for a
+    # busy pull request (page size cut to 2 for the capture; oids, cursors and
+    # counts replaced): the second page leaves out the finished commits list
+    # (``@include``) and pages the force-pushes back, and filteredCount counts
+    # only the force-pushes before the cursor (3, then 1).
+    replies = json.loads((FIXTURES / "previous_heads_pages_live.json").read_text())
+    seen = []
+
+    def fetch(variables):
+        seen.append(dict(variables))
+        return replies[min(len(seen), len(replies)) - 1]
+
+    heads = github.read_previous_heads(fetch, "a" * 40)
+    # The confirming read (both lists left out) gets the last reply's head,
+    # base and force-push count, as a real one would when nothing moved.
+    assert seen[2] == {"forced": False, "commits": False}
+    assert seen[0] == {"forced": True, "commits": True}
+    assert seen[1] == {
+        "forced": True,
+        "commits": False,
+        "forcedBefore": "Y3Vyc29yOnYyOpPPAAAAAAAAAAEBqzAwMDAwMDAwMDAy",
+    }
+    assert heads == ["f" * 40, "c" * 40, "e" * 40, "d" * 40]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("AIGATE_LIVE_PR"),
+    reason="set AIGATE_LIVE_PR=owner/name#number (and gh auth) to run the live check",
+)
+def test_live_smoke_previous_heads_are_read_whole() -> None:
+    # The real query, variables and paging against a real pull request (one
+    # force-pushed more than a page of times shows the paging): every earlier
+    # head is read, or it raises.
+    slug, _, num = os.environ["AIGATE_LIVE_PR"].partition("#")
+    pull = github.gh_json([f"repos/{slug}/pulls/{num}"])
+    head = pull["head"]["sha"]
+    heads = github.previous_heads(slug, int(num), head)
+    assert head.lower() not in heads
+    assert len(heads) == len(set(heads))

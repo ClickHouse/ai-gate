@@ -1631,3 +1631,178 @@ def test_call_counts_classify_rest_search_and_graphql(mocker):
     assert github.call_counts() == {"rest": 1, "search": 1, "graphql": 1}
     github.reset_call_counts()
     assert github.call_counts() == {"rest": 0, "search": 0, "graphql": 0}
+
+
+@pytest.mark.parametrize(
+    "path, template",
+    [
+        ("repos/o/r/pulls/7/reviews?per_page=100", "repos/*/*/pulls/*/reviews"),
+        ("repos/o/r/contents/.github/ai-gate.yml", "repos/*/*/contents/*"),
+        ("repos/o/r/compare/a...b", "repos/*/*/compare/*"),
+        ("/repos/o/r/commits/abc123/check-runs", "repos/*/*/commits/*/check-runs"),
+        ("search/issues?q=sha", "search/issues"),
+        ("orgs/acme/teams/sec/members", "orgs/*/teams/*/members"),
+        (
+            "repos/o/r/collaborators/alice/permission",
+            "repos/*/*/collaborators/*/permission",
+        ),
+        ("repos/o/r", "repos/*/*"),
+        ("graphql", "graphql"),
+    ],
+)
+def test_a_call_is_recorded_as_a_template_with_no_names(path, template):
+    assert github.path_template(path) == template
+
+
+@pytest.mark.parametrize(
+    "cmd, method, endpoint",
+    [
+        (["gh", "api", "repos/o/r/pulls/1"], "GET", "repos/o/r/pulls/1"),
+        (["gh", "api", "--paginate", "repos/o/r/files"], "GET", "repos/o/r/files"),
+        (
+            ["gh", "api", "-X", "POST", "repos/o/r/check-runs", "-f", "name=x"],
+            "POST",
+            "repos/o/r/check-runs",
+        ),
+        (
+            ["gh", "api", "repos/o/r/contents/x", "--method", "GET", "-f", "ref=main"],
+            "GET",
+            "repos/o/r/contents/x",
+        ),
+        (
+            ["gh", "api", "repos/o/r/pulls/1/reviews", "-f", "event=APPROVE"],
+            "POST",
+            "repos/o/r/pulls/1/reviews",
+        ),
+        (["gh", "api", "graphql", "-f", "query=x"], "POST", "graphql"),
+    ],
+)
+def test_the_method_and_endpoint_of_a_gh_call(cmd, method, endpoint):
+    assert github._method(cmd) == method
+    assert github._endpoint(cmd) == endpoint
+
+
+def test_call_timing_records_each_call_slowest_first(mocker):
+    # Start and end of each call, then call_timing's own reading.
+    ticks = [0.0, 0.5, 1.0, 3.0, 4.0, 5.0]
+    mocker.patch.object(
+        github.time, "monotonic", side_effect=lambda: ticks.pop(0) if ticks else 6.0
+    )
+    answers = iter(
+        [
+            mocker.Mock(returncode=0, stdout="[]", stderr=""),
+            mocker.Mock(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)"),
+            mocker.Mock(returncode=0, stdout="{}", stderr=""),
+        ]
+    )
+    mocker.patch.object(
+        github.subprocess, "run", side_effect=lambda *a, **k: next(answers)
+    )
+    mocker.patch.object(github, "_STARTED", 0.0)
+    github.reset_call_counts()
+    github._run(["gh", "api", "repos/o/r/pulls/1"], capture_output=True, text=True)
+    github._run(
+        ["gh", "api", "repos/o/r/pulls/1/files"], capture_output=True, text=True
+    )
+    github._run(
+        ["gh", "api", "graphql", "-f", "query=x"], capture_output=True, text=True
+    )
+    timing = github.call_timing(slowest=2)
+    github.reset_call_counts()
+    assert timing["calls"] == {"rest": 2, "search": 0, "graphql": 1}
+    assert timing["ms"] == {"rest": 2500, "search": 0, "graphql": 1000}
+    assert timing["slowest"] == [
+        {
+            "call": "GET repos/*/*/pulls/*/files",
+            "kind": "rest",
+            "status": "404",
+            "ms": 2000,
+        },
+        {"call": "POST graphql", "kind": "graphql", "status": "ok", "ms": 1000},
+    ]
+    assert timing["process_ms"] == 6000
+    assert github.call_timing()["slowest"] == []  # reset forgets them too
+
+
+def test_a_timed_out_call_is_recorded_as_a_timeout(mocker):
+    mocker.patch.object(
+        github.subprocess,
+        "run",
+        side_effect=github.subprocess.TimeoutExpired(cmd="gh", timeout=60),
+    )
+    github.reset_call_counts()
+    with pytest.raises(github.GitHubError):
+        github._run(["gh", "api", "repos/o/r"], capture_output=True, text=True)
+    (slow,) = github.call_timing()["slowest"]
+    github.reset_call_counts()
+    assert slow["status"] == "timeout" and slow["call"] == "GET repos/*/*"
+
+
+def test_the_result_line_comes_with_a_call_timing_line(mocker, monkeypatch, capsys):
+    _patch_event(mocker).return_value = 7
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=[])
+    monkeypatch.setenv("AIGATE_RESULT_JSON", "true")
+    cli.main(["gate"])
+    records = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    timing = [r for r in records if r.get("event") == cli.CALL_TIMING_EVENT]
+    assert len(timing) == 1 and timing[0]["pr"] == 1
+    assert set(timing[0]) >= {"calls", "ms", "slowest", "process_ms"}
+
+
+def test_no_call_timing_line_unless_the_result_line_is_asked_for(mocker, capsys):
+    _patch_event(mocker).return_value = 7
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=[])
+    cli.main(["gate"])
+    assert cli.CALL_TIMING_EVENT not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "path, template",
+    [
+        ("repos/acme/merge/pulls/42", "repos/*/*/pulls/*"),
+        ("repos/users/status/commits/files/status", "repos/*/*/commits/*/status"),
+        ("orgs/users/teams/members/members", "orgs/*/teams/*/members"),
+        ("repos/o/r/git/ref/heads/merge/status", "repos/*/*/git/ref/*"),
+        ("repos/o/r/actions/runs/99/rerun", "repos/*/*/actions/runs/*/rerun"),
+    ],
+)
+def test_an_identifier_is_masked_even_when_it_reads_like_a_word(path, template):
+    assert github.path_template(path) == template
+
+
+def test_totals_stay_exact_past_the_kept_slowest_calls(mocker):
+    mocker.patch.object(
+        github.subprocess,
+        "run",
+        return_value=mocker.Mock(returncode=0, stdout="[]", stderr=""),
+    )
+    ticks = iter(range(10**6))
+    mocker.patch.object(github.time, "monotonic", side_effect=lambda: next(ticks))
+    github.reset_call_counts()
+    for _ in range(github._SLOWEST_KEPT * 3):
+        github._run(["gh", "api", "repos/o/r"], capture_output=True, text=True)
+    timing = github.call_timing(slowest=2)
+    github.reset_call_counts()
+    calls = github._SLOWEST_KEPT * 3
+    assert timing["calls"]["rest"] == calls
+    assert timing["ms"]["rest"] == calls * 1000  # one tick a call, exact
+    assert len(timing["slowest"]) == 2
+
+
+def test_a_failure_to_record_never_fails_the_call(mocker):
+    proc = mocker.Mock(returncode=0, stdout="[]", stderr="")
+    mocker.patch.object(github.subprocess, "run", return_value=proc)
+    mocker.patch.object(github, "path_template", side_effect=RuntimeError("boom"))
+    github.reset_call_counts()
+    assert (
+        github._run(["gh", "api", "repos/o/r"], capture_output=True, text=True) is proc
+    )
+    assert github.call_timing()["calls"]["rest"] == 1
+    assert github.call_timing()["ms"]["rest"] >= 0  # still counted in the total
+    github.reset_call_counts()

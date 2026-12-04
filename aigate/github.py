@@ -2,12 +2,15 @@
 
 Every GitHub call goes through here, so the decision modules (``gate``,
 ``escalation``, ``ledger``, ``tiers``) stay free of I/O. In Actions, ``gh``
-authenticates with ``GITHUB_TOKEN``.
+authenticates with ``GITHUB_TOKEN``. With ``AIGATE_GITHUB_HTTP=1`` the same
+``gh api`` calls are sent from this process instead (``ghhttp``), answering
+exactly as ``gh`` does.
 """
 
 from __future__ import annotations
 
 import base64
+import heapq
 import itertools
 import json
 import os
@@ -15,8 +18,10 @@ import re
 import subprocess
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 
+from . import ghhttp
 from .gate import PENDING, SUCCESS, Signal
 
 # Where GitHub looks for CODEOWNERS, in its own precedence order.
@@ -54,6 +59,82 @@ GH_TIMEOUT_SECONDS = 60
 # GraphQL (points). Every `gh` call goes through ``_run``, so this is exact.
 _calls = {"rest": 0, "search": 0, "graphql": 0}
 
+# What the calls cost in time, for the caller's timing line (``call_timing``):
+# the total per budget, exact however many calls, and the slowest calls as a
+# min-heap of ``(ms, n, (kind, method, template, status))``. The path is a
+# template (``path_template``): no owner, name, number, commit or file.
+_call_ms = {"rest": 0, "search": 0, "graphql": 0}
+_slowest: list[tuple[int, int, tuple[str, str, str, str]]] = []
+_SLOWEST_KEPT = 10
+_seq = itertools.count()
+# When this module was imported: the process's own time, which the caller
+# subtracts from its wall time to see the start-up cost.
+_STARTED = time.monotonic()
+
+# The words of GitHub's API paths kept as they are; every other segment (an
+# owner, a name, a number, a commit, a file path) becomes ``*``.
+_PATH_WORDS = frozenset(
+    {
+        "app",
+        "attempts",
+        "branches",
+        "check-runs",
+        "check-suites",
+        "codeowners",
+        "collaborators",
+        "comments",
+        "commits",
+        "compare",
+        "contents",
+        "deliveries",
+        "dismissals",
+        "errors",
+        "events",
+        "files",
+        "git",
+        "graphql",
+        "heads",
+        "hook",
+        "installation",
+        "installations",
+        "issues",
+        "labels",
+        "members",
+        "memberships",
+        "merge",
+        "orgs",
+        "permission",
+        "properties",
+        "protection",
+        "pulls",
+        "ref",
+        "refs",
+        "repos",
+        "repositories",
+        "requested_reviewers",
+        "reviews",
+        "rules",
+        "rulesets",
+        "search",
+        "status",
+        "statuses",
+        "teams",
+        "timeline",
+        "trees",
+        "user",
+        "users",
+        "values",
+        "access_tokens",
+        "actions",
+        "jobs",
+        "rerun",
+        "rerun-failed-jobs",
+        "runs",
+        "workflows",
+    }
+)
+_HTTP_STATUS = re.compile(r"HTTP (\d{3})")
+
 
 def _classify(cmd: list[str]) -> str:
     if "graphql" in cmd:
@@ -71,16 +152,208 @@ def call_counts() -> dict[str, int]:
 def reset_call_counts() -> None:
     for key in _calls:
         _calls[key] = 0
+        _call_ms[key] = 0
+    _slowest.clear()
+
+
+# After these words the next segment(s) are an identifier (a login, a name,
+# a number, a commit), always ``*`` even when it reads like a word.
+_ID_AFTER = {
+    "repos": 2,
+    "orgs": 1,
+    "users": 1,
+    "teams": 1,
+    "pulls": 1,
+    "issues": 1,
+    "commits": 1,
+    "comments": 1,
+    "reviews": 1,
+    "check-runs": 1,
+    "check-suites": 1,
+    "collaborators": 1,
+    "members": 1,
+    "memberships": 1,
+    "labels": 1,
+    "branches": 1,
+    "statuses": 1,
+    "installations": 1,
+    "deliveries": 1,
+    "rulesets": 1,
+    "trees": 1,
+    "runs": 1,
+    "jobs": 1,
+    "workflows": 1,
+}
+# After these, everything left is one identifier (a file path, a ref with
+# slashes, ``a...b``): one ``*``.
+_REST_AFTER = frozenset({"contents", "ref", "refs", "compare", "codeowners"})
+
+
+def path_template(path: str) -> str:
+    """``path`` with only GitHub's own words kept: safe to aggregate.
+
+    ``repos/o/r/pulls/7/reviews?per_page=100`` is ``repos/*/*/pulls/*/reviews``.
+    An identifier is masked by its position, so a repository named ``merge``
+    or a login ``users`` never survives.
+    """
+    parts = [p for p in path.split("?", 1)[0].strip("/").split("/") if p]
+    out: list[str] = []
+    i = 0
+    while i < len(parts):
+        part = parts[i]
+        if part not in _PATH_WORDS:
+            out.append("*")
+            i += 1
+            continue
+        out.append(part)
+        i += 1
+        if part in _REST_AFTER and i < len(parts) and part != "codeowners":
+            out.append("*")
+            break
+        take = min(_ID_AFTER.get(part, 0), len(parts) - i)
+        out.extend("*" * take)
+        i += take
+    return "/".join(out) or "?"
+
+
+# The `gh api` flags that take a value (the next argument is not the endpoint).
+_VALUE_FLAGS = frozenset(
+    {
+        "-X",
+        "--method",
+        "-q",
+        "--jq",
+        "-H",
+        "--header",
+        "-f",
+        "--raw-field",
+        "-F",
+        "--field",
+        "--input",
+        "-t",
+        "--template",
+        "-p",
+        "--preview",
+        "--cache",
+        "--hostname",
+    }
+)
+
+
+def _endpoint(cmd: list[str]) -> str:
+    """The endpoint of a ``gh api`` command: its one positional argument."""
+    if cmd[:2] != ["gh", "api"]:
+        return " ".join(str(a) for a in cmd[:2])
+    args = [str(a) for a in cmd[2:]]
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in _VALUE_FLAGS:
+            skip = True
+        elif not arg.startswith("-"):
+            return arg
+    return "?"
+
+
+def _method(cmd: list[str]) -> str:
+    """The HTTP method ``gh api`` sends for ``cmd``."""
+    args = [str(a) for a in cmd]
+    for i, arg in enumerate(args):
+        if arg in ("-X", "--method") and i + 1 < len(args):
+            return args[i + 1].upper()
+        if arg.startswith("--method="):
+            return arg.split("=", 1)[1].upper()
+    if "graphql" in args or any(
+        a in ("-f", "-F", "--field", "--raw-field", "--input") for a in args
+    ):
+        return "POST"  # gh sends fields as a POST body unless told otherwise
+    return "GET"
+
+
+def _status(proc: subprocess.CompletedProcess[str]) -> str:
+    if proc.returncode == 0:
+        return "ok"
+    found = _HTTP_STATUS.search(str(proc.stderr or ""))
+    return found.group(1) if found else "error"
 
 
 def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-    _calls[_classify(cmd)] += 1
+    kind = _classify(cmd)
+    _calls[kind] += 1
+    started = time.monotonic()
+    status = "error"
     try:
-        return subprocess.run(cmd, timeout=GH_TIMEOUT_SECONDS, **kwargs)
-    except subprocess.TimeoutExpired as exc:
+        timeout: float = GH_TIMEOUT_SECONDS
+        try:
+            proc = _in_process(cmd, kwargs)
+        except ghhttp.HandedToGhError:
+            # A read handed over part-way (a page off the API host) gets
+            # only what is left of the one call's timeout.
+            proc = None
+            timeout = GH_TIMEOUT_SECONDS - (time.monotonic() - started)
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(cmd, GH_TIMEOUT_SECONDS) from None
+        if proc is None:
+            proc = subprocess.run(cmd, timeout=timeout, **kwargs)
+        status = _status(proc)
+        return proc
+    except (subprocess.TimeoutExpired, ghhttp.TimedOutError) as exc:
+        status = "timeout"
         raise GitHubError(
             f"{' '.join(cmd[:3])} timed out after {GH_TIMEOUT_SECONDS}s"
         ) from exc
+    finally:
+        _record(cmd, kind, status, int((time.monotonic() - started) * 1000))
+
+
+def _in_process(
+    cmd: list[str], kwargs: dict
+) -> subprocess.CompletedProcess[str] | None:
+    """``cmd`` answered by ``ghhttp`` (``AIGATE_GITHUB_HTTP=1``), or ``None``
+    to run ``gh``: the switch off, no token, or a call it does not handle.
+    Only the text-capturing calls every caller here makes are eligible."""
+    if kwargs != {"capture_output": True, "text": True} or not ghhttp.enabled():
+        return None
+    return ghhttp.run(cmd, GH_TIMEOUT_SECONDS)
+
+
+def _record(cmd: list[str], kind: str, status: str, ms: int) -> None:
+    """Add one call to the timing totals; never fails the call it times."""
+    _call_ms[kind] += ms  # first: the total stays exact whatever follows
+    try:
+        if len(_slowest) < _SLOWEST_KEPT or ms > _slowest[0][0]:
+            endpoint = "graphql" if kind == "graphql" else _endpoint(cmd)
+            entry = (
+                ms,
+                next(_seq),
+                (kind, _method(cmd), path_template(endpoint), status),
+            )
+            if len(_slowest) < _SLOWEST_KEPT:
+                heapq.heappush(_slowest, entry)
+            else:
+                heapq.heapreplace(_slowest, entry)
+    except Exception:  # timing is never worth a failed call
+        pass
+
+
+def call_timing(slowest: int = 3) -> dict:
+    """What this process's GitHub calls cost in time, for one timing line.
+
+    ``ms`` totals per budget, the ``slowest`` calls, and ``process_ms``: the
+    time since this module was imported (the caller's wall time minus this is
+    the process's start-up).
+    """
+    worst = sorted(_slowest, key=lambda e: (-e[0], e[1]))[:slowest]
+    return {
+        "calls": dict(_calls),
+        "ms": dict(_call_ms),
+        "slowest": [
+            {"call": f"{method} {template}", "kind": kind, "status": status, "ms": ms}
+            for ms, _, (kind, method, template, status) in worst
+        ],
+        "process_ms": int((time.monotonic() - _STARTED) * 1000),
+    }
 
 
 def gh_json(args: list[str]) -> object:
@@ -640,16 +913,19 @@ _CHANGED_PATHS_TTL_SECONDS = 120
 _changed_paths_cache: dict[tuple[str, int], tuple[float, list[str]]] = {}
 
 
-def changed_paths(slug: str, pr_number: int) -> list[str]:
+def changed_paths(slug: str, pr_number: int, *, fresh: bool = False) -> list[str]:
     """Return the paths a pull request changes, for risk tiering.
 
     An unreadable, truncated or malformed response fails closed rather than
     returning a short list that would tier too low. Renames return both the new
     and the previous name, so renaming a sensitive file does not escape the tier.
-    Memoised for ``_CHANGED_PATHS_TTL_SECONDS`` per (repo, number).
+    Memoised for ``_CHANGED_PATHS_TTL_SECONDS`` per (repo, number); ``fresh``
+    reads GitHub regardless. The list can change without the head moving: it
+    is measured from where the branch meets the base, which a base that gains
+    one of the branch's commits moves.
     """
     key = (slug, pr_number)
-    cached = _changed_paths_cache.get(key)
+    cached = None if fresh else _changed_paths_cache.get(key)
     if cached is not None and time.monotonic() - cached[0] < _CHANGED_PATHS_TTL_SECONDS:
         return list(cached[1])
     paths = _read_changed_paths(slug, pr_number)
@@ -979,22 +1255,64 @@ def pull_detail(slug: str, pr_number: int) -> dict | None:
 
 # --- Reads for carrying a clean review over an unchanged change (carry.py) ---
 
-# Each list is read in one page; a pull request with more of either is no
-# carry (an unread head may hold a newer red review).
-PREVIOUS_HEADS_PAGE = 50
-_PREVIOUS_HEADS_QUERY = """
-query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      timelineItems(last: 50, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+# Both lists are read whole, newest page first, PREVIOUS_HEADS_PAGE items a
+# page (GitHub's most), at most PREVIOUS_HEADS_MAX_PAGES pages, then one small
+# confirming read: two GraphQL calls for most pull requests, only when a
+# carry is considered (Bugbot skipped the head). A second page matters for force-pushes that
+# keep returning to the same few heads (``carry.MAX_CANDIDATES`` counts
+# distinct heads); a longer list is not read, and nothing is carried (an
+# unread head may hold a newer red review). 200 also stays below GitHub's
+# 250-commit cap on a pull request's commit list, so a capped list is never
+# taken for a whole one.
+PREVIOUS_HEADS_PAGE = 100
+PREVIOUS_HEADS_MAX_PAGES = 2
+# ``@include`` leaves a finished list out of the next page's reply. On every
+# page, ``headRefOid``, the base (``baseRefName``, ``baseRefOid``) and
+# ``forcedNow`` (the whole force-push count, read without a cursor) show the
+# pull request did not move meanwhile: cursors are positions, so a push
+# between pages (even one that returns to the same head), a new base or a
+# rewritten one would shift them and leave an earlier head unread. A base
+# that merely moves on during a two-page read costs that read its carry.
+_PREVIOUS_HEADS_QUERY = f"""
+query($owner: String!, $name: String!, $number: Int!,
+      $forced: Boolean!, $commits: Boolean!,
+      $forcedBefore: String, $commitsBefore: String) {{
+  repository(owner: $owner, name: $name) {{
+    pullRequest(number: $number) {{
+      headRefOid
+      baseRefName
+      baseRefOid
+      forcedNow: timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {{
+        filteredCount
+      }}
+      timelineItems(last: {PREVIOUS_HEADS_PAGE}, before: $forcedBefore,
+                    itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) @include(if: $forced) {{
+        filteredCount
+        pageInfo {{ hasPreviousPage startCursor }}
+        nodes {{ ... on HeadRefForcePushedEvent {{ beforeCommit {{ oid }} }} }}
+      }}
+      commits(last: {PREVIOUS_HEADS_PAGE}, before: $commitsBefore) @include(if: $commits) {{
         totalCount
-        nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } } }
-      }
-      commits(last: 50) { totalCount nodes { commit { oid } } }
-    }
-  }
-}
+        pageInfo {{ hasPreviousPage startCursor }}
+        nodes {{ commit {{ oid }} }}
+      }}
+    }}
+  }}
+}}
 """
+PREVIOUS_HEADS_QUERY = _PREVIOUS_HEADS_QUERY
+
+# (connection, the query's include flag, its cursor variable, its count, the
+# node's commit field, whether the count is of the items before the cursor).
+# A filtered timeline's ``totalCount`` counts EVERY timeline item (comments,
+# labels, ...); the force-pushes alone are ``filteredCount``, which counts
+# those before the page's cursor (all of them on the first page). A commits
+# ``totalCount`` is the whole list on every page.
+_HEAD_LISTS = (
+    ("timelineItems", "forced", "forcedBefore", "filteredCount", "beforeCommit", True),
+    ("commits", "commits", "commitsBefore", "totalCount", "commit", False),
+)
+_OID = re.compile(r"[0-9a-fA-F]{40}")
 
 
 def previous_heads(slug: str, number: int, head: str) -> list[str]:
@@ -1002,51 +1320,193 @@ def previous_heads(slug: str, number: int, head: str) -> list[str]:
     alternating with the pull request's own commits (a merge of the base keeps
     the earlier head as a parent)."""
     owner, name = slug.split("/", 1)
-    data = gh_json(
-        [
-            "graphql",
-            "-f",
-            f"query={_PREVIOUS_HEADS_QUERY}",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "-F",
-            f"number={number}",
-        ]
-    )
-    heads = previous_heads_from(data, head)
+
+    def fetch(variables: dict) -> object:
+        args = ["graphql", "-f", f"query={_PREVIOUS_HEADS_QUERY}"]
+        # Strings with -f (an all-digit owner stays a string), the number and
+        # the include flags with -F (typed); an unset cursor is left out.
+        args += ["-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"]
+        for key, value in variables.items():
+            if isinstance(value, bool):
+                args += ["-F", f"{key}={'true' if value else 'false'}"]
+            elif value is not None:
+                args += ["-f", f"{key}={value}"]
+        return gh_json(args)
+
+    heads = read_previous_heads(fetch, head)
     if heads is None:
         raise GitHubError(f"{slug}#{number}: no pull request in the GraphQL reply")
     return heads
 
 
-PREVIOUS_HEADS_QUERY = _PREVIOUS_HEADS_QUERY
+def read_previous_heads(fetch: Callable[[dict], object], head: str) -> list[str] | None:
+    """Page through ``PREVIOUS_HEADS_QUERY`` with ``fetch(variables) -> reply``
+    (the caller adds owner, name and number) until both lists are whole.
 
-
-def previous_heads_from(data: object, head: str) -> list[str] | None:
-    """The earlier heads in a ``PREVIOUS_HEADS_QUERY`` reply, newest first, or
-    None when the reply names no pull request. Raises ``GitHubError`` when
-    either list is longer than one page: an incomplete list proves nothing."""
-    pull = (
-        (((data or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
-        if isinstance(data, dict)
-        else None
+    The earlier heads, newest first, or None when a reply names no pull
+    request. Raises ``GitHubError`` when either list cannot be read whole:
+    longer than the page limit, a malformed page or node, a count that
+    changes while it is read or that the pages do not add up to exactly, a
+    commit listed twice, or a pull request whose head, base or force-push
+    count moves before the read is confirmed (one more, small call after the
+    last page). An incomplete list proves nothing.
+    """
+    variables: dict = {"forced": True, "commits": True}
+    oids: dict[str, list[str]] = {spec[0]: [] for spec in _HEAD_LISTS}
+    totals: dict[str, int] = {}
+    base: tuple = ()
+    pushes = 0
+    for page_number in range(PREVIOUS_HEADS_MAX_PAGES):
+        pull = _pull_of(fetch(dict(variables)))
+        if pull is None:
+            if page_number:
+                # Gone in the middle of the read: what was read is not whole.
+                raise GitHubError("earlier heads: the pull request vanished mid-read")
+            return None
+        if page_number == 0:
+            base, pushes = _steady_first(pull, head)
+        else:
+            _steady_still(pull, head, base, pushes)
+        for key, flag, cursor, count, field, before_cursor in _HEAD_LISTS:
+            if not variables[flag]:
+                continue
+            conn = pull.get(key)
+            page = conn.get("nodes") if isinstance(conn, dict) else None
+            info = conn.get("pageInfo") if isinstance(conn, dict) else None
+            total = conn.get(count) if isinstance(conn, dict) else None
+            if not isinstance(page, list) or not isinstance(info, dict):
+                raise GitHubError(f"earlier heads: {key} unreadable")
+            if not isinstance(total, int) or isinstance(total, bool):
+                raise GitHubError(f"earlier heads: {key} incomplete ({total!r})")
+            limit = PREVIOUS_HEADS_MAX_PAGES * PREVIOUS_HEADS_PAGE
+            if len(page) > PREVIOUS_HEADS_PAGE or total > limit:
+                raise GitHubError(
+                    f"earlier heads: {key} longer than {limit} ({total}); "
+                    "not all read"
+                )
+            read = len(oids[key])
+            if before_cursor and not read and total != pushes:
+                # The first page's own count must be the whole one, read in
+                # the same reply (a force-push between the two would leave
+                # the newest replaced head unread).
+                raise GitHubError(
+                    f"earlier heads: {key} changed while it was read "
+                    f"({total} where {pushes} force-pushes were counted)"
+                )
+            totals.setdefault(key, total)
+            # The first page's count is the whole list; every later page must
+            # agree with it (a push or a rewrite meanwhile: read again later).
+            expected = totals[key] - (read if before_cursor else 0)
+            if total != expected:
+                raise GitHubError(
+                    f"earlier heads: {key} changed while it was read "
+                    f"({total} where {expected} was expected)"
+                )
+            # A page is oldest first; an older page goes in front.
+            oids[key] = [_node_oid(n, field, key) for n in page] + oids[key]
+            more = info.get("hasPreviousPage")
+            if more is True:
+                before = info.get("startCursor")
+                if not page or not isinstance(before, str) or not before:
+                    raise GitHubError(f"earlier heads: {key} has no cursor")
+                variables[cursor] = before
+                continue
+            if more is not False:
+                raise GitHubError(f"earlier heads: {key} unreadable")
+            variables[flag] = False
+            variables.pop(cursor, None)
+            if len(oids[key]) != totals[key]:
+                raise GitHubError(
+                    f"earlier heads: {key} incomplete "
+                    f"({len(oids[key])} of {totals[key]} read)"
+                )
+            if not before_cursor and len(set(oids[key])) != len(oids[key]):
+                raise GitHubError(f"earlier heads: {key} lists a commit twice")
+            if not before_cursor and head.lower() not in oids[key]:
+                # A pull request's commits always hold its head: lists read
+                # after a force-push elsewhere in the same reply do not.
+                raise GitHubError(f"earlier heads: {key} do not hold the head")
+        if not variables["forced"] and not variables["commits"]:
+            # Read again with both lists left out: a push or a base move that
+            # landed while a reply resolved (after its head, base and count,
+            # but before its lists) shows now; otherwise every list was read
+            # while the pull request stood still.
+            again = _pull_of(fetch(dict(variables)))
+            if again is None:
+                raise GitHubError("earlier heads: the pull request vanished mid-read")
+            _steady_still(again, head, base, pushes)
+            return _earlier_heads(oids["timelineItems"], oids["commits"], head)
+    unread = [spec[0] for spec in _HEAD_LISTS if variables[spec[1]]]
+    raise GitHubError(
+        f"earlier heads: {', '.join(unread)} longer than "
+        f"{PREVIOUS_HEADS_MAX_PAGES * PREVIOUS_HEADS_PAGE} "
+        f"({', '.join(str(totals.get(k)) for k in unread)}); not all read"
     )
-    if not isinstance(pull, dict):
-        return None
-    for key in ("timelineItems", "commits"):
-        total = (pull.get(key) or {}).get("totalCount")
-        if not isinstance(total, int) or total > PREVIOUS_HEADS_PAGE:
-            raise GitHubError(f"earlier heads: {key} incomplete ({total!r})")
-    forced = [
-        ((n or {}).get("beforeCommit") or {}).get("oid")
-        for n in ((pull.get("timelineItems") or {}).get("nodes") or [])
-    ]
-    commits = [
-        ((n or {}).get("commit") or {}).get("oid")
-        for n in ((pull.get("commits") or {}).get("nodes") or [])
-    ]
+
+
+def _steady_first(pull: dict, head: str) -> tuple[tuple, int]:
+    """The first reply's base and whole force-push count, after checking it
+    is about ``head``."""
+    _same_head(pull, head)
+    base = (pull.get("baseRefName"), pull.get("baseRefOid"))
+    if not all(isinstance(part, str) and part for part in base):
+        raise GitHubError(f"earlier heads: base unreadable ({base!r})")
+    return base, _push_count(pull)
+
+
+def _steady_still(pull: dict, head: str, base: tuple, pushes: int) -> None:
+    """A later reply must show the pull request as the first one did."""
+    _same_head(pull, head)
+    seen = (pull.get("baseRefName"), pull.get("baseRefOid"))
+    if seen != base:
+        raise GitHubError(
+            f"earlier heads: the base changed while it was read ({base!r}, then {seen!r})"
+        )
+    now = _push_count(pull)
+    if now != pushes:
+        raise GitHubError(
+            f"earlier heads: force-pushed while it was read ({pushes}, then {now})"
+        )
+
+
+def _same_head(pull: dict, head: str) -> None:
+    moved = pull.get("headRefOid")
+    if not isinstance(moved, str) or moved.lower() != head.lower():
+        raise GitHubError(
+            f"earlier heads: the pull request's head is {moved!r} while "
+            f"reading {head[:12]}'s"
+        )
+
+
+def _push_count(pull: dict) -> int:
+    counted = pull.get("forcedNow")
+    now = counted.get("filteredCount") if isinstance(counted, dict) else None
+    if not isinstance(now, int) or isinstance(now, bool):
+        raise GitHubError(f"earlier heads: force-push count unreadable ({now!r})")
+    return now
+
+
+def _node_oid(node: object, field: str, key: str) -> str:
+    """The commit oid of one node, lowercased; a node without one raises
+    (it would be an earlier head left unread)."""
+    commit = node.get(field) if isinstance(node, dict) else None
+    oid = commit.get("oid") if isinstance(commit, dict) else None
+    if not isinstance(oid, str) or not _OID.fullmatch(oid):
+        raise GitHubError(f"earlier heads: a {key} entry names no commit")
+    return oid.lower()
+
+
+def _pull_of(data: object) -> dict | None:
+    """The reply's pull request; None when the reply names none."""
+    node: object = data
+    for key in ("data", "repository", "pullRequest"):
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else None
+
+
+def _earlier_heads(forced: list[str], commits: list[str], head: str) -> list[str]:
+    """Both lists of oids (oldest first, as GitHub pages them) as earlier
+    heads, newest first."""
 
     # Alternate the two, newest first: a reader that stops early still sees
     # the newest heads of both kinds (a rebase's and a merge's).

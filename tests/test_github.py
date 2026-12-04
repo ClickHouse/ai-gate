@@ -103,6 +103,20 @@ def test_changed_paths_is_read_once_per_pull_request(mocker):
     assert gh.call_count == 2
 
 
+def test_a_fresh_read_skips_the_cache_and_refreshes_it(mocker):
+    # The list can change without the head moving (the base gained one of
+    # the branch's commits): the approver's last check reads it fresh.
+    gh = mocker.patch.object(
+        github,
+        "gh_json",
+        side_effect=[[[{"filename": "a.py"}]], [[{"filename": "b.py"}]]],
+    )
+    assert github.changed_paths("o/r", 7) == ["a.py"]
+    assert github.changed_paths("o/r", 7, fresh=True) == ["b.py"]
+    assert github.changed_paths("o/r", 7) == ["b.py"]  # the fresh one is kept
+    assert gh.call_count == 2
+
+
 def test_changed_paths_cache_never_hides_a_refusal_or_failure(mocker):
     gh = mocker.patch.object(
         github, "gh_json", side_effect=_realistic_error("x", "HTTP 502")

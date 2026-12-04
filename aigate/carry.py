@@ -13,8 +13,9 @@ review in for it, only when all of these hold:
 * those skips started after the pull request was opened and after its base
   last changed;
 * every earlier head of THIS pull request is read (its force-push history
-  and its commits, each complete in one page, at most ``MAX_CANDIDATES`` in
-  all; more, or a list GitHub says is longer, is no carry);
+  and its commits, each read whole over at most
+  ``github.PREVIOUS_HEADS_MAX_PAGES`` pages, at most ``MAX_CANDIDATES`` in
+  all; more, or a list that cannot be read whole, is no carry);
 * the head X Bugbot reviewed most recently has only clean reviews: every run
   there that reviewed anything concluded ``success`` (a finding, an unknown
   or a pending run there is no carry, and no other head is tried instead),

@@ -1252,6 +1252,8 @@ def _env_flag(name: str, *, default: bool) -> bool:
 # job status: what it decided, and whether and as which check run it published
 # that. The human-readable output is unchanged either way.
 RESULT_EVENT = "ai-gate-result"
+# The line printed with it: what the run's GitHub calls cost in time.
+CALL_TIMING_EVENT = "call-timing"
 
 
 def _result_line(
@@ -1282,6 +1284,12 @@ def _result_line(
                 "title": decision.title,
                 "summary": decision.summary,
             },
+            sort_keys=True,
+        )
+    )
+    print(
+        json.dumps(
+            {"event": CALL_TIMING_EVENT, "pr": pull.number, **github.call_timing()},
             sort_keys=True,
         )
     )
