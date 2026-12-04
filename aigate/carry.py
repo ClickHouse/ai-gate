@@ -15,7 +15,8 @@ review in for it, only when all of these hold:
 * every earlier head of THIS pull request is read (its force-push history
   and its commits, each read whole over at most
   ``github.PREVIOUS_HEADS_MAX_PAGES`` pages, at most ``MAX_CANDIDATES`` in
-  all; more, or a list that cannot be read whole, is no carry);
+  all, their runs within ``READ_BUDGET_SECONDS``; more, or a list that cannot
+  be read whole, is no carry);
 * the head X Bugbot reviewed most recently has only clean reviews: every run
   there that reviewed anything concluded ``success`` (a finding, an unknown
   or a pending run there is no carry, and no other head is tried instead),
@@ -50,6 +51,7 @@ rule.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -59,6 +61,13 @@ from .reviewers import REVIEWERS
 # Earlier heads read; a pull request with more is no carry. Every earlier
 # head is read, because any of them may hold a newer red review.
 MAX_CANDIDATES = 100
+# Seconds the reads of the earlier heads' runs may take; past this, no carry.
+# Each head's runs are one paginated read (about 1.5 s), and the gate runs
+# under the approver's 60 s subprocess limit with its own reads around this:
+# a pull request with dozens of earlier heads would otherwise never finish
+# and never publish a verdict. No carry is the gate's ordinary "waiting for
+# Bugbot" (fail closed), as for a list that cannot be read whole.
+READ_BUDGET_SECONDS = 15.0
 # The reviewer whose skips this answers (the skip is Bugbot's wording).
 CARRIED_REVIEWER = "bugbot"
 
@@ -141,6 +150,7 @@ def carried_review(
     head = head.lower()
     seen: set[str] = {head}
     reviewed: list[tuple[str, list[Signal]]] = []
+    started = time.monotonic()
     for sha in reads.previous_heads(number, head):
         sha = str(sha or "").lower()
         if not sha or sha in seen:
@@ -148,6 +158,8 @@ def carried_review(
         seen.add(sha)
         if len(seen) > MAX_CANDIDATES + 1:
             return None  # unread heads may hold a newer red review
+        if time.monotonic() - started > READ_BUDGET_SECONDS:
+            return None  # likewise: the rest are unread
         reviews = _reviews(reads.signals(sha))
         if reviews:
             reviewed.append((sha, reviews))

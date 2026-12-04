@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import types
+
 import pytest
 
 from aigate import carry
@@ -962,3 +964,45 @@ def test_malformed_review_pages_raise(pages):
 
     with pytest.raises(github.GitHubError):
         github.bugbot_reviews_from(pages, REVIEWERS["bugbot"])
+
+
+def test_earlier_heads_past_the_time_budget_are_no_carry(monkeypatch):
+    # Dozens of earlier heads, each a paginated read: the gate must still
+    # finish under the approver's subprocess limit. Running out of time
+    # leaves heads unread, which may hold a newer red review: no carry.
+    fake = Fake()
+    fake.heads = [OLD] + [f"{i:040x}" for i in range(1, 40)]
+    clock = iter(float(t) for t in range(0, 1000, 5))  # 5 s per read
+    # Only carry's clock: the process's own time.monotonic is left alone.
+    monkeypatch.setattr(
+        carry, "time", types.SimpleNamespace(monotonic=lambda: next(clock))
+    )
+    read = []
+    signals = fake.reads().signals
+
+    def counted(sha):
+        read.append(sha)
+        return signals(sha)
+
+    reads = fake.reads()
+    reads = carry.Reads(
+        signals=counted,
+        previous_heads=reads.previous_heads,
+        run_pulls=reads.run_pulls,
+        last_base_change=reads.last_base_change,
+        pull_reviews=reads.pull_reviews,
+    )
+    got = carry.carried_review(
+        reads,
+        number=7,
+        head=HEAD,
+        opened_at=OPENED,
+        required=["bugbot"],
+        signals=[_run("neutral", "2026-12-03T10:00:00Z", SKIPPED)],
+    )
+    assert got is None
+    assert len(read) <= carry.READ_BUDGET_SECONDS / 5 + 1  # stopped early
+
+
+def test_a_history_read_within_the_budget_still_carries():
+    assert _carry(Fake()) is not None
