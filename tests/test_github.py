@@ -93,6 +93,54 @@ def test_a_hung_gh_call_becomes_a_github_error(mocker):
         github.gh_json(["repos/o/r"])
 
 
+def test_a_dropped_read_is_retried_and_then_succeeds(mocker):
+    # gh itself fails with this when GitHub returns an empty or cut-off body.
+    sleep = mocker.patch.object(github.time, "sleep")
+    run = mocker.patch.object(
+        github.subprocess,
+        "run",
+        side_effect=[
+            _proc(returncode=1, stderr="unexpected end of JSON input"),
+            _proc(returncode=1, stderr="HTTP 502: Bad Gateway"),
+            _proc('[{"number": 7}]'),
+        ],
+    )
+    assert github.gh_json(["repos/o/r/commits/abc/pulls"]) == [{"number": 7}]
+    assert run.call_count == 3
+    assert [c.args[0] for c in sleep.call_args_list] == [1, 3]
+
+
+def test_a_read_that_keeps_dropping_becomes_a_github_error(mocker):
+    mocker.patch.object(github.time, "sleep")
+    run = mocker.patch.object(
+        github.subprocess,
+        "run",
+        return_value=_proc(returncode=1, stderr="unexpected end of JSON input"),
+    )
+    with pytest.raises(github.GitHubError, match="unexpected end of JSON input"):
+        github.gh_json(["repos/o/r/commits/abc/pulls"])
+    assert run.call_count == github.GH_READ_ATTEMPTS
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "HTTP 404: Not Found",
+        "HTTP 403: API rate limit exceeded",
+        "HTTP 401: Bad credentials",
+    ],
+)
+def test_a_refusal_is_not_retried(mocker, stderr):
+    sleep = mocker.patch.object(github.time, "sleep")
+    run = mocker.patch.object(
+        github.subprocess, "run", return_value=_proc(returncode=1, stderr=stderr)
+    )
+    with pytest.raises(github.GitHubError, match=stderr):
+        github.gh_json(["repos/o/r/pulls/1"])
+    assert run.call_count == 1
+    sleep.assert_not_called()
+
+
 def test_changed_paths_is_read_once_per_pull_request(mocker):
     # The policy and the approver's floor both need it in one run.
     gh = mocker.patch.object(github, "gh_json", return_value=[[{"filename": "a.py"}]])

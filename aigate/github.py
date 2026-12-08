@@ -356,15 +356,47 @@ def call_timing(slowest: int = 3) -> dict:
     }
 
 
+# stderr fragments of a read that GitHub (or the network) dropped half way: an
+# empty or cut-off body makes gh itself fail with "unexpected end of JSON
+# input". A rerun of the same GET is safe and usually works, where a refusal
+# makes a person rerun the whole gate.
+_TRANSIENT_STDERR = (
+    "unexpected end of JSON input",
+    "HTTP 500",
+    "HTTP 502",
+    "HTTP 503",
+    "HTTP 504",
+    "connection reset",
+    "unexpected EOF",
+    "TLS handshake timeout",
+)
+GH_READ_ATTEMPTS = 3
+_GH_RETRY_DELAYS_SECONDS = (1, 3)
+
+
+def _is_transient(stderr: str) -> bool:
+    return any(fragment in stderr for fragment in _TRANSIENT_STDERR)
+
+
 def gh_json(args: list[str]) -> object:
-    """Run ``gh api <args>`` and parse stdout as JSON."""
-    proc = _run(
-        ["gh", "api", *args],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        raise GitHubError(f"gh api {' '.join(args)} failed: {proc.stderr.strip()}")
+    """Run ``gh api <args>`` and parse stdout as JSON.
+
+    Every caller is a read, so a transient failure is retried a couple of times
+    before it becomes a ``GitHubError``. Other failures (404, 403, a rate
+    limit) are not retried.
+    """
+    for attempt in range(GH_READ_ATTEMPTS):
+        proc = _run(
+            ["gh", "api", *args],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            break
+        stderr = proc.stderr.strip()
+        if attempt == GH_READ_ATTEMPTS - 1 or not _is_transient(stderr):
+            raise GitHubError(f"gh api {' '.join(args)} failed: {stderr}")
+        time.sleep(_GH_RETRY_DELAYS_SECONDS[attempt])
     try:
         return json.loads(proc.stdout or "null")
     except json.JSONDecodeError as exc:
