@@ -969,7 +969,7 @@ def _read_changed_paths(slug: str, pr_number: int) -> list[str]:
 _MAX_THREAD_PAGES = 10
 MAX_REVIEW_THREADS = 100 * _MAX_THREAD_PAGES
 
-_REVIEW_THREADS_QUERY = """
+REVIEW_THREADS_QUERY = """
 query($owner:String!, $name:String!, $pr:Int!, $after:String) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$pr) {
@@ -1003,7 +1003,22 @@ def review_threads(slug: str, pr_number: int) -> dict:
     lets a caller tell a truncated list from a complete one.
     """
     owner, name = slug.split("/", 1)
-    merged = _review_threads_page(owner, name, pr_number, None)
+    return read_review_threads(
+        lambda after: _review_threads_page(owner, name, pr_number, after),
+        slug,
+        pr_number,
+    )
+
+
+def read_review_threads(
+    fetch: Callable[[str | None], dict], slug: str, pr_number: int
+) -> dict:
+    """Page through ``REVIEW_THREADS_QUERY`` with ``fetch(after) -> reply`` (the
+    caller adds owner, name and number), as ``review_threads`` does over ``gh``.
+
+    Raises ``GitHubError`` on any partial reply (``_read_thread_page``).
+    """
+    merged = fetch(None)
     merged_threads, page_info = _read_thread_page(merged, slug, pr_number)
     merged_nodes = list(merged_threads["nodes"])
     for _ in range(_MAX_THREAD_PAGES - 1):
@@ -1015,7 +1030,7 @@ def review_threads(slug: str, pr_number: int) -> dict:
                 f"GraphQL reply for {slug}#{pr_number} has more review threads "
                 f"but no cursor to read them"
             )
-        page = _review_threads_page(owner, name, pr_number, after)
+        page = fetch(after)
         threads, page_info = _read_thread_page(page, slug, pr_number)
         seen = {n.get("id") for n in merged_nodes}
         merged_nodes += [n for n in threads["nodes"] if n.get("id") not in seen]
@@ -1062,7 +1077,7 @@ def _review_threads_page(
         "api",
         "graphql",
         "-f",
-        f"query={_REVIEW_THREADS_QUERY}",
+        f"query={REVIEW_THREADS_QUERY}",
         "-F",
         f"owner={owner}",
         "-F",

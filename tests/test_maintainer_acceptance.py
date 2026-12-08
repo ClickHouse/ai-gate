@@ -1007,3 +1007,153 @@ def test_an_unknown_wording_hidden_by_a_clean_re_run_is_still_reported(mocker, c
     assert cli.main(["gate"]) == 1
     assert "AI review history cannot be trusted" in _gate_comment()
     assert '"event": "bugbot-unknown-wording"' in capsys.readouterr().err
+
+
+# --- who accepted, for a consumer that acts on the verdict --------------------
+
+PULL = github.PullRef(1, "abc", "main", "2000-01-01T00:00:00Z")
+
+
+def test_a_green_on_accepted_findings_names_who_accepted_them(mocker):
+    _setup(mocker, NEUTRAL, _thread(resolved_by="maintainer", replies=["maintainer"]))
+    decision = cli.evaluate("o/r", PULL, "cursor[bot]", human_fallback=False)
+    assert decision.outcome == SUCCESS and decision.title == cli.ACCEPTED_TITLE
+    assert decision.accepted_by == ("maintainer",)
+
+
+def test_a_clean_review_names_nobody(mocker):
+    _setup(mocker, [_run(SUCCESS, "2026-11-27T05:46:00Z")])
+    decision = cli.evaluate("o/r", PULL, "cursor[bot]", human_fallback=False)
+    assert decision.outcome == SUCCESS and decision.accepted_by == ()
+
+
+def test_under_a_policy_the_green_keeps_who_resolved_the_findings(mocker):
+    import test_enforce as te
+
+    _policy_setup(
+        mocker,
+        NEUTRAL,
+        _policy_thread(te.AUTHOR, [te.AUTHOR]),
+        policy=te.POLICY_NO_SECURITY,
+        roles={te.AUTHOR: "maintain"},
+    )
+    pull = github.PullRef(1, te.HEAD, "main", "2000-01-01T00:00:00Z")
+    decision = cli.evaluate("o/r", pull, "cursor[bot]", human_fallback=False)
+    assert decision.outcome == SUCCESS and decision.accepted_by == (te.AUTHOR,)
+    assert decision.title != cli.ACCEPTED_TITLE
+
+
+def _reads(payload, roles, *, threads_error=None, role_error=None):
+    def review_threads(number):
+        if threads_error:
+            raise github.GitHubError(threads_error)
+        return payload
+
+    def role_name(login):
+        if role_error:
+            raise github.GitHubError(role_error)
+        return roles.get(login)
+
+    return cli.FindingReads(
+        history=lambda sha: NEUTRAL,
+        review_threads=review_threads,
+        role_name=role_name,
+        last_base_change=lambda number: None,
+    )
+
+
+def test_the_reads_can_be_passed_in_and_apply_the_same_rule(mocker):
+    # No gh read at all: the approver's proof passes its own REST reads.
+    gh = [
+        mocker.patch.object(github, name, side_effect=AssertionError(name))
+        for name in ("signals_for", "review_threads", "repo_role_name")
+    ]
+    node = _thread(resolved_by="maintainer", replies=["maintainer"])
+    judged = cli.judge_reported_findings(
+        "o/r",
+        PULL,
+        ["bugbot"],
+        NEUTRAL,
+        PULL.created_at,
+        decide(["bugbot"], NEUTRAL),
+        "cursor[bot]",
+        None,
+        _reads(_payload(node), {"maintainer": "maintain"}),
+    )
+    assert judged.greened and judged.decision.accepted_by == ("maintainer",)
+    assert not any(m.called for m in gh)
+    judged = cli.judge_reported_findings(
+        "o/r",
+        PULL,
+        ["bugbot"],
+        NEUTRAL,
+        PULL.created_at,
+        decide(["bugbot"], NEUTRAL),
+        "cursor[bot]",
+        None,
+        _reads(_payload(node), {"maintainer": "write"}),
+    )
+    assert not judged.greened and judged.decision.outcome != SUCCESS
+
+
+def test_a_failed_read_passed_in_is_final_and_red():
+    judged = cli.judge_reported_findings(
+        "o/r",
+        PULL,
+        ["bugbot"],
+        NEUTRAL,
+        PULL.created_at,
+        decide(["bugbot"], NEUTRAL),
+        "cursor[bot]",
+        None,
+        _reads({}, {}, threads_error="HTTP 502"),
+    )
+    assert judged.decision.outcome != SUCCESS and not judged.greened
+
+
+def test_review_threads_page_through_any_fetch():
+    first = _payload(_thread())
+    first["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"] = {
+        "hasNextPage": True,
+        "endCursor": "c1",
+    }
+    second = _payload(dict(_thread(), id="PRRT_2"))
+    asked = []
+
+    def fetch(after):
+        asked.append(after)
+        return first if after is None else second
+
+    data = github.read_review_threads(fetch, "o/r", 1)
+    assert asked == [None, "c1"]
+    nodes = data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    assert [n["id"] for n in nodes] == ["PRRT_1", "PRRT_2"]
+    with pytest.raises(github.GitHubError):
+        github.read_review_threads(lambda after: {"errors": ["x"]}, "o/r", 1)
+
+
+@pytest.mark.parametrize(
+    "error,transient",
+    [("HTTP 502: Bad Gateway", True), ("HTTP 404: Not Found", False)],
+    ids=["failed-read", "no-such-collaborator"],
+)
+def test_an_unreadable_resolver_role_is_transient_only_when_the_read_failed(
+    error, transient
+):
+    # Every finding replied to and resolved; only the resolver's role is not
+    # known. A failed read is retried (transient), never the verdict that the
+    # findings stand; a 404 is GitHub's answer and not accepted.
+    node = _thread(resolved_by="maintainer", replies=["maintainer"])
+    judged = cli.judge_reported_findings(
+        "o/r",
+        PULL,
+        ["bugbot"],
+        NEUTRAL,
+        PULL.created_at,
+        decide(["bugbot"], NEUTRAL),
+        "cursor[bot]",
+        None,
+        _reads(_payload(node), {}, role_error=error),
+    )
+    assert not judged.greened and judged.decision.outcome != SUCCESS
+    assert judged.decision.transient is transient

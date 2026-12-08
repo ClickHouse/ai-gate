@@ -75,6 +75,10 @@ class Decision:
     # running. Accepted findings on the commit's threads can then green it
     # (``cli``); with no thread to judge it stays red.
     findings_only: bool = False
+    # Who answered and resolved the reported findings a SUCCESS stands on,
+    # when it stands on accepted findings rather than a clean review
+    # (``cli._with_accepted_findings``), so a consumer can name them.
+    accepted_by: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.retryable is None:

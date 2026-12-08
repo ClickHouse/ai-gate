@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import carry, codeowners, escalation, github, reviewers, threads
@@ -199,11 +200,49 @@ def _with_human_fallback(
     )
 
 
+@dataclass(frozen=True)
+class FindingReads:
+    """The GitHub reads judging a reviewer's reported findings needs, for one
+    repository, so the gate (``gh``) and the approver's proof (its own REST
+    client) apply one rule (``judge_reported_findings``).
+
+    A failed read raises ``github.GitHubError``.
+    """
+
+    # Every check run on a commit, with summaries (``signals_for`` all_runs).
+    history: Callable[[str], list[Signal]]
+    # A pull request's raw review-thread payload (``review_threads``).
+    review_threads: Callable[[int], dict]
+    # A login's built-in role on the repository (``repo_role_name``).
+    role_name: Callable[[str], str | None]
+    # When a pull request's base last changed (``last_base_change``).
+    last_base_change: Callable[[int], str | None]
+
+
+def _gh_finding_reads(slug: str, number: int) -> FindingReads:
+    """``FindingReads`` backed by the gate's ``gh`` reads."""
+
+    def history(sha: str) -> list[Signal]:
+        runs = github.signals_for(slug, sha, all_runs=True)
+        # A clean re-run hides an unknown run from the latest-only listing,
+        # yet that run is what keeps the gate red here: report it too.
+        _report_unknown_wordings(slug, number, runs)
+        return runs
+
+    return FindingReads(
+        history=history,
+        review_threads=lambda n: github.review_threads(slug, n),
+        role_name=lambda login: github.repo_role_name(slug, login),
+        last_base_change=lambda n: github.last_base_change(slug, n),
+    )
+
+
 def _maintainer_accepted(
     slug: str,
     finding: threads.ObservedFinding,
     roles: dict[str, str | None],
     head_sha: str | None = None,
+    role_name: Callable[[str], str | None] | None = None,
 ) -> bool:
     """Return True if a maintainer replied in ``finding``'s thread and resolved it.
 
@@ -212,7 +251,8 @@ def _maintainer_accepted(
     about why the finding is wrong. A thread resolved before the code moved
     (outdated) accepted an earlier state and does not count, unless it was
     posted on ``head_sha`` itself (only the base moved: the same code). An
-    unreadable role does not count. ``roles`` caches logins already looked up.
+    unreadable role does not count. ``roles`` caches logins already looked up;
+    ``role_name`` reads a role (``github.repo_role_name`` by default).
     """
     login = finding.resolved_by_login
     if not finding.is_resolved or not login:
@@ -224,10 +264,31 @@ def _maintainer_accepted(
     key = login.casefold()
     if key not in roles:
         try:
-            roles[key] = github.repo_role_name(slug, login)
-        except github.GitHubError:
-            roles[key] = None
+            roles[key] = (
+                role_name(login)
+                if role_name is not None
+                else github.repo_role_name(slug, login)
+            )
+        except github.GitHubError as exc:
+            # Not accepted either way. A 404 or 422 is GitHub's answer (no such
+            # collaborator); anything else is a read that failed, which the
+            # caller reports as transient so it is retried, not a verdict.
+            roles[key] = None if _is_an_answer(exc) else ROLE_UNREADABLE
     return roles[key] in MAINTAINER_ROLES
+
+
+# ``roles`` value for a resolver whose role read failed (not an answer).
+ROLE_UNREADABLE = "\0unreadable"
+
+
+def _is_an_answer(exc: BaseException) -> bool:
+    """Whether a failed GitHub read was an answer (404, 422), not a failure."""
+    text = str(exc)
+    return any(s in text for s in ("HTTP 404", "Not Found", "HTTP 422"))
+
+
+# The title of a green that stands on findings a maintainer accepted.
+ACCEPTED_TITLE = "AI review findings accepted by a maintainer"
 
 
 def _accept_step() -> str:
@@ -361,6 +422,7 @@ def _with_accepted_findings(
     policy: GatePolicy | None,
     reported: Reported | None = None,
     snapshot: dict | None = None,
+    reads: FindingReads | None = None,
 ) -> Decision:
     """Judge the reviewer's findings on this commit by who resolved them.
 
@@ -373,11 +435,13 @@ def _with_accepted_findings(
     resolved on the current code must be a maintainer's reply-and-resolve
     (``_maintainer_accepted``). Under a policy the ledger in ``_enforce``
     judges the resolutions, so a reported-findings FAILURE with no open thread
-    is handed to it. Read failures keep the decision red.
+    is handed to it. Read failures keep the decision red. ``reads`` are the
+    gate's ``gh`` reads unless given.
     """
+    reads = reads or _gh_finding_reads(slug, pull.number)
     sticky = decision.outcome == SUCCESS
     try:
-        data = github.review_threads(slug, pull.number)
+        data = reads.review_threads(pull.number)
     except github.GitHubError as exc:
         return _failed(f"could not read the AI reviewer's findings — {exc}")
     if threads.has_more_threads(data):
@@ -445,6 +509,7 @@ def _with_accepted_findings(
                 "The reviewer reported findings on this commit; none is open. "
                 "The escalation policy decides how they were resolved."
             ),
+            accepted_by=_resolvers(current),
         )
 
     if not sticky and not open_ and not current:
@@ -452,15 +517,25 @@ def _with_accepted_findings(
         return decision
     roles: dict[str, str | None] = {}
     not_accepted = [
-        f for f in current if not _maintainer_accepted(slug, f, roles, head)
+        f
+        for f in current
+        if not _maintainer_accepted(slug, f, roles, head, reads.role_name)
     ]
+    if not open_ and any(
+        roles.get((f.resolved_by_login or "").casefold()) == ROLE_UNREADABLE
+        for f in not_accepted
+    ):
+        # Every finding is resolved, and the one thing between this and a
+        # green is a resolver's role GitHub did not return: a failed read,
+        # retried, never a verdict that the findings stand.
+        return _failed("the role of a maintainer who resolved a finding is unreadable")
     if not open_ and not not_accepted:
         if missing:
             return _missing_decision(missing)
         return dataclasses.replace(
             decision,
             outcome=SUCCESS,
-            title="AI review findings accepted by a maintainer",
+            title=ACCEPTED_TITLE,
             summary=(
                 f"The reviewer reported findings on this commit. Each of the "
                 f"{len(current)} on the current code was answered and resolved "
@@ -469,6 +544,7 @@ def _with_accepted_findings(
                 + "."
             ),
             findings_only=False,
+            accepted_by=_resolvers(current),
         )
 
     if not sticky and not not_accepted:
@@ -516,6 +592,10 @@ def _with_accepted_findings(
         summary=summary,
         findings_on_head=True,
     )
+
+
+def _resolvers(findings: list[threads.ObservedFinding]) -> tuple[str, ...]:
+    return tuple(sorted({f.resolved_by_login for f in findings if f.resolved_by_login}))
 
 
 def _with_open_findings(
@@ -640,6 +720,7 @@ def _accepted_review_is_current(
     opened_at: str,
     decision: Decision,
     history: list[Signal] | None = None,
+    reads: FindingReads | None = None,
 ) -> Decision:
     """Keep a green from accepted findings only if a review that reported
     findings started after the pull request's base last changed.
@@ -651,7 +732,11 @@ def _accepted_review_is_current(
     on the head, with summaries) must hold a run that started strictly after
     the change and states how many findings it found.
     """
-    changed = github.last_base_change(slug, pull.number)
+    changed = (
+        reads.last_base_change(pull.number)
+        if reads is not None
+        else github.last_base_change(slug, pull.number)
+    )
     if changed is None or changed <= opened_at:
         return decision
     current, earlier = _split_by_opening(signals, changed)
@@ -769,6 +854,101 @@ def _contain(numbers: list[int]) -> str:
     return "contain" if len(numbers) > 1 else "contains"
 
 
+@dataclass(frozen=True)
+class Judged:
+    """What ``judge_reported_findings`` decided.
+
+    ``final``: a read failed, and ``decision`` is the verdict as it stands
+    (nothing else applies to it). ``greened``: accepted findings turned a red
+    review green; the caller still ties that review to this pull request
+    (``_sole_pull``). ``snapshot`` holds the review threads judged.
+    """
+
+    decision: Decision
+    final: bool = False
+    greened: bool = False
+    snapshot: dict = dataclasses.field(default_factory=dict)
+
+
+def judge_reported_findings(
+    slug: str,
+    pull: github.PullRef,
+    required: list[str],
+    signals: list[Signal],
+    opened_at: str,
+    decision: Decision,
+    reviewer_login: str,
+    policy: GatePolicy | None,
+    reads: FindingReads,
+) -> Judged:
+    """Hold ``decision`` (``decide`` on the head's runs) to the findings its
+    reviewer reported on this commit, in any run: ``evaluate``'s own step,
+    with the reads passed in so the approver's proof applies this one rule.
+
+    A clean latest run does not clear findings an earlier run on the same
+    commit reported, and a red one turns green only when every finding was
+    accepted (``_with_accepted_findings``) by a review that is this pull
+    request's (``_accepted_review_is_current``).
+    """
+    reported = Reported()
+    history: list[Signal] = []
+    snapshot: dict = {}
+    # Reviewers whose findings are threads; a conclusion-only reviewer's runs
+    # report nothing to judge here.
+    threaded = [k for k in required if reviewers.REVIEWERS[k].has_threads]
+    if (
+        reviewer_login
+        and threaded
+        and (decision.outcome == SUCCESS or decision.findings_only)
+    ):
+        # GitHub lists only each check's latest run by default, so a clean
+        # re-run hides the run that reported findings: read every run on the
+        # commit, whenever it ran, so neither a re-run nor retargeting clears
+        # them. Its summaries also say how many findings there were.
+        try:
+            history = reads.history(pull.head_sha)
+        except github.GitHubError as exc:
+            return Judged(
+                _failed(f"could not read the AI review's earlier runs — {exc}"),
+                final=True,
+            )
+        reported = _reported_findings(threaded, history)
+        if reported.near_cap or (decision.outcome == SUCCESS and reported.unknown):
+            decision = _history_untrusted(reported)
+        elif reported.any and not decision.findings_on_head:
+            decision = dataclasses.replace(decision, findings_on_head=True)
+    if (
+        reviewer_login
+        and decision.findings_on_head
+        and (decision.outcome == SUCCESS or decision.findings_only)
+    ):
+        was_red = decision.outcome == FAILURE
+        decision = _with_accepted_findings(
+            slug, pull, decision, reviewer_login, policy, reported, snapshot, reads
+        )
+        if was_red and decision.outcome == SUCCESS:
+            # Greened by accepted findings: the review whose findings were
+            # accepted must be this pull request's, by the rule a clean pass
+            # meets (``_tied_to_this_pull``): started after the base last
+            # changed...
+            try:
+                decision = _accepted_review_is_current(
+                    slug, pull, required, signals, opened_at, decision, history, reads
+                )
+            except github.GitHubError as exc:
+                return Judged(
+                    _failed(
+                        "could not check that the AI review is for this pull "
+                        f"request — {exc}"
+                    ),
+                    final=True,
+                )
+            return Judged(
+                decision, greened=decision.outcome == SUCCESS, snapshot=snapshot
+            )
+    return Judged(decision, snapshot=snapshot)
+
+
 class _Unread:
     """Marker for "``evaluate`` reads the config itself" (``None`` means absent)."""
 
@@ -866,59 +1046,32 @@ def evaluate(
             return _failed(
                 f"could not check that the AI review is for this pull request — {exc}"
             )
-    reported = Reported()
-    history: list[Signal] = []
+    judged = judge_reported_findings(
+        slug,
+        pull,
+        required,
+        signals,
+        opened_at,
+        decision,
+        reviewer_login,
+        policy,
+        _gh_finding_reads(slug, pull.number),
+    )
+    decision = judged.decision
+    if judged.final:
+        return decision
+    if judged.greened:
+        # ... and no other pull request containing the commit (the search
+        # ``_sole_pull`` reads is the gate's own, not part of ``reads``).
+        try:
+            decision = _sole_pull(slug, pull, decision)
+        except github.GitHubError as exc:
+            return _failed(
+                f"could not check that the AI review is for this pull request — {exc}"
+            )
     # The review threads the findings were judged on, for the policy to judge
     # the same snapshot.
-    snapshot: dict = {}
-    # Reviewers whose findings are threads; a conclusion-only reviewer's runs
-    # report nothing to judge here.
-    threaded = [k for k in required if reviewers.REVIEWERS[k].has_threads]
-    if (
-        reviewer_login
-        and threaded
-        and (decision.outcome == SUCCESS or decision.findings_only)
-    ):
-        # GitHub lists only each check's latest run by default, so a clean
-        # re-run hides the run that reported findings: read every run on the
-        # commit, whenever it ran, so neither a re-run nor retargeting clears
-        # them. Its summaries also say how many findings there were.
-        try:
-            history = github.signals_for(slug, pull.head_sha, all_runs=True)
-        except github.GitHubError as exc:
-            return _failed(f"could not read the AI review's earlier runs — {exc}")
-        # A clean re-run hides an unknown run from the latest-only listing,
-        # yet that run is what keeps the gate red here: report it too.
-        _report_unknown_wordings(slug, pull.number, history)
-        reported = _reported_findings(threaded, history)
-        if reported.near_cap or (decision.outcome == SUCCESS and reported.unknown):
-            decision = _history_untrusted(reported)
-        elif reported.any and not decision.findings_on_head:
-            decision = dataclasses.replace(decision, findings_on_head=True)
-    if (
-        reviewer_login
-        and decision.findings_on_head
-        and (decision.outcome == SUCCESS or decision.findings_only)
-    ):
-        was_red = decision.outcome == FAILURE
-        decision = _with_accepted_findings(
-            slug, pull, decision, reviewer_login, policy, reported, snapshot
-        )
-        if was_red and decision.outcome == SUCCESS:
-            # Greened by accepted findings: the review whose findings were
-            # accepted must be this pull request's, by the rule a clean pass
-            # meets (``_tied_to_this_pull``): started after the base last
-            # changed, and no other pull request containing the commit.
-            try:
-                decision = _accepted_review_is_current(
-                    slug, pull, required, signals, opened_at, decision, history
-                )
-                if decision.outcome == SUCCESS:
-                    decision = _sole_pull(slug, pull, decision)
-            except github.GitHubError as exc:
-                return _failed(
-                    f"could not check that the AI review is for this pull request — {exc}"
-                )
+    snapshot = judged.snapshot
     if human_fallback and decision.outcome == FAILURE:
         decision = _with_open_findings(slug, pull, decision, reviewer_login)
     if human_fallback and decision.outcome != SUCCESS:
@@ -953,6 +1106,12 @@ def evaluate(
                 title="Human approval in place of AI review (escalation policy also satisfied)",
                 summary=f"{before_policy.summary}\n\n{decision.summary}",
                 via_human_fallback=True,
+            )
+        elif before_policy.accepted_by and decision.outcome == SUCCESS:
+            # The policy accepted the findings the green stood on: keep who
+            # resolved them, so the green does not read as a clean review.
+            decision = dataclasses.replace(
+                decision, accepted_by=before_policy.accepted_by
             )
     return decision
 
