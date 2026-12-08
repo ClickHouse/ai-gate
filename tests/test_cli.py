@@ -117,7 +117,9 @@ def test_read_config_text_decodes_and_reads_from_base_ref(mocker):
     assert argv[argv.index("--method") + 1] == "GET"
 
 
-def _patch_event(mocker, slug="o/r", base="main", head="abc"):
+def _patch_event(mocker, slug="o/r", base="main", head="abc", head_repo=None):
+    # The head's repository: this one unless a test says a fork's.
+    head_repo = head_repo or slug
     mocker.patch.object(github, "repo_slug", return_value=slug)
     mocker.patch.object(
         github,
@@ -125,7 +127,7 @@ def _patch_event(mocker, slug="o/r", base="main", head="abc"):
         return_value={
             "pull_request": {
                 "number": 1,
-                "head": {"sha": head},
+                "head": {"sha": head, "repo": {"full_name": head_repo}},
                 "base": {"ref": base},
                 "created_at": OPENED,
             }
@@ -141,7 +143,12 @@ def _patch_event(mocker, slug="o/r", base="main", head="abc"):
     mocker.patch.object(github, "review_threads", return_value={})
     # The live PR (re-runs replay the original event): same head, not a draft.
     mocker.patch.object(
-        github, "pull_detail", return_value={"head": {"sha": head}, "draft": False}
+        github,
+        "pull_detail",
+        return_value={
+            "head": {"sha": head, "repo": {"full_name": head_repo}},
+            "draft": False,
+        },
     )
     # Stub the PR comment I/O. No existing comment by default, and no actor
     # login (the github.token / App-token case).
@@ -899,9 +906,9 @@ def test_timed_out_wait_says_it_stopped_waiting(mocker, monkeypatch):
     assert cli.main(["gate"]) == 1
     body = _gate_comment()
     assert "stopped waiting after 15 minutes" in body
-    # Nobody has to click "Re-run jobs": the approver does it, or the command.
-    assert "re-runs this gate automatically" in body
-    assert "/ai-gate check" in body
+    # Nobody has to click "Re-run jobs": the approver does it.
+    assert "This re-runs automatically" in body
+    assert "You don't need to re-run it." in body
 
 
 def test_config_error_says_fix_it_on_the_base_branch(mocker):
@@ -913,7 +920,9 @@ def test_config_error_says_fix_it_on_the_base_branch(mocker):
     assert "could not decide" in body
 
 
-def test_draft_fails_at_once_and_says_mark_it_ready(mocker, monkeypatch):
+def test_draft_fails_at_once_and_says_mark_it_ready(mocker, monkeypatch, capsys):
+    # Outside a workflow run first, whatever runs the tests (CI sets it).
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     _patch_event(mocker)
     github.pull_detail.return_value["draft"] = True  # type: ignore[attr-defined]
     mocker.patch.object(github, "read_config_text", return_value=None)
@@ -923,11 +932,80 @@ def test_draft_fails_at_once_and_says_mark_it_ready(mocker, monkeypatch):
     assert cli.main(["gate"]) == 1
     sleep.assert_not_called()
     body = _gate_comment()
-    assert "Draft pull request" in body
+    assert "Draft pull request — nothing to fix yet" in body
+    assert "Nothing is wrong with the change." in body
     assert "Ready for review" in body
+    assert "re-runs on its own. You don't need to re-run it." in body
     assert "stopped waiting" not in body
-    assert "re-runs this gate automatically" in body and "/ai-gate check" in body
-    assert "does not re-run the gate by itself" not in body
+    # No "Re-run jobs" button for a draft: re-running cannot help until it
+    # is ready, and then it happens on its own.
+    assert "Re-run the gate" not in body
+    # A notice annotation, not an error, in a workflow run's log only.
+    assert "::notice" not in capsys.readouterr().out
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert cli.main(["gate"]) == 1
+    assert f"::notice title={cli.CHECK_RUN_NAME}::{cli.DRAFT_TITLE}" in (
+        capsys.readouterr().out
+    )
+
+
+def test_a_forks_draft_keeps_the_button_for_its_maintainer(mocker, monkeypatch):
+    # Daybreak/Bugbot: the bot never re-runs a fork's gate, so nothing may
+    # promise it, and the re-run button stays.
+    _patch_event(mocker, head_repo="someone/r")
+    github.pull_detail.return_value["draft"] = True  # type: ignore[attr-defined]
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=[])
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "from a fork, so the bot does not re-run its gate" in body
+    assert "You don't need to re-run it" not in body
+    assert "[Re-run the gate](https://github.com/o/r/actions/runs/42)" in body
+
+
+def test_a_forks_timed_out_wait_says_a_maintainer_re_runs_it(mocker, monkeypatch):
+    _patch_event(mocker, head_repo="someone/r")
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot(PENDING))
+    mocker.patch.object(cli.time, "sleep")
+    monkeypatch.setenv("AIGATE_WAIT_SECONDS", "900")
+    monkeypatch.setenv("AIGATE_POLL_SECONDS", "900")
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "a maintainer re-runs it" in body
+    assert "This re-runs automatically" not in body
+
+
+def test_an_event_without_a_pull_request_reads_the_head_repo_live(mocker):
+    # Bugbot: a check-run event names no pull request; the same-repository
+    # pull request must not be told a maintainer re-runs it.
+    mocker.patch.object(
+        cli.github, "pull_detail", return_value={"head": {"repo": {"full_name": "o/r"}}}
+    )
+    pull = cli._with_head_repo("o/r", 7, {}, {"check_run": {"id": 1}})
+    assert cli._from_fork("o/r", pull) is False
+    cli.github.pull_detail.assert_called_once_with("o/r", 7)
+    # Known already: nothing read.
+    cli.github.pull_detail.reset_mock()
+    known = {"head": {"repo": {"full_name": "someone/r"}}}
+    assert cli._with_head_repo("o/r", 7, known, {}) is known
+    cli.github.pull_detail.assert_not_called()
+
+
+def test_a_green_gate_reads_nothing_for_the_fork_text(mocker):
+    _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot(SUCCESS))
+    looked = mocker.patch.object(cli, "_with_head_repo")
+    assert cli.main(["gate"]) == 0
+    looked.assert_not_called()
+
+
+def test_an_unreadable_head_repository_counts_as_a_fork():
+    assert cli._from_fork("o/r", {}) is True
+    assert cli._from_fork("o/r", {"head": {"repo": {"full_name": "O/R"}}}) is False
 
 
 def test_draft_that_bugbot_did_review_is_judged_normally(mocker):

@@ -1167,16 +1167,31 @@ def cmd_gate(args: argparse.Namespace) -> int:
     # A ruleset-required workflow is not re-triggered when the reviewer finishes,
     # so optionally wait for it here.
     wait_seconds = _env_int("AIGATE_WAIT_SECONDS", 0)
+    live = _live_pull(slug, pull.number) if decision.outcome == PENDING else {}
+    # The approver re-runs only a same-repository pull request's gate run (a
+    # fork's never: rule (d)); unknown counts as a fork, so no text promises
+    # a re-run that will not come. Read only when the text needs it.
+    known: list[bool] = []
+
+    def fork() -> bool:
+        if not known:
+            known.append(
+                _from_fork(slug, _with_head_repo(slug, pull.number, live, event))
+            )
+        return known[0]
+
+    drafted = False
     if (
         decision.outcome == PENDING
-        and _live_pull(slug, pull.number).get("draft")
+        and live.get("draft")
         and not _reviewer_has_posted(slug, pull)
     ):
         # Bugbot does not review drafts, so do not wait for a review that is not
         # coming. Still fail closed rather than skip: a skipped required workflow
         # counts as success. A review already running on a draft is waited for.
-        decision = _draft_decision()
+        decision = _draft_decision(fork=fork())
         wait_seconds = 0
+        drafted = True
     elif wait_seconds > 0 and decision.retryable:
         decision = _wait_for_terminal(
             slug, pull, args.reviewer_login, decision, wait_seconds
@@ -1194,7 +1209,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
         return 1
 
     if not decision.ok and decision.rerun_helps:
-        decision = _with_rerun_hint(decision, wait_seconds)
+        decision = _with_rerun_hint(decision, wait_seconds, fork=fork())
     note = os.environ.get("AIGATE_SUMMARY_NOTE", "").strip()
     if note:
         # A caller's one line about how this verdict was reached (for example
@@ -1221,6 +1236,9 @@ def cmd_gate(args: argparse.Namespace) -> int:
                 pull, decision, check_run_id=None, pushed_past=False, stale=changed
             )
             return 1
+    if drafted and os.environ.get("GITHUB_ACTIONS") == "true":
+        # A notice, not an error, in the run's log: red by design.
+        print(f"::notice title={CHECK_RUN_NAME}::{DRAFT_TITLE}")
     check_run_id, reused = _publish_gate_check(
         slug, pull.head_sha, decision.outcome, decision.title, decision.summary
     )
@@ -1316,25 +1334,72 @@ def _reviewer_has_posted(slug: str, pull: github.PullRef) -> bool:
 # re-runs it once the review lands (ai-gate-approver, gate_rerun.py), and the
 # bot command asks it to look now.
 AUTO_RERUN_NOTE = (
-    "The bot re-runs this gate automatically when you mark the pull request "
-    "ready or the review lands; or comment `/ai-gate check`."
+    "This re-runs automatically when the pull request is marked ready, the "
+    "review lands, a person approves or a finding is resolved. You don't need "
+    "to re-run it."
+)
+# The approver never re-runs a fork's gate run: a maintainer does.
+FORK_RERUN_NOTE = (
+    "This pull request is from a fork, so the bot does not re-run its gate: "
+    "once the review is in, a maintainer re-runs it with “Re-run jobs”, or a "
+    "push re-runs it."
 )
 
 
-def _draft_decision() -> Decision:
+def _event_pull(event: object) -> dict:
+    pull = event.get("pull_request") if isinstance(event, dict) else None
+    return pull if isinstance(pull, dict) else {}
+
+
+def _head_repo(pull: dict) -> object:
+    return ((pull.get("head") or {}).get("repo") or {}).get("full_name")
+
+
+def _with_head_repo(slug: str, number: int, live: dict, event: object) -> dict:
+    """The pull request as far as its head repository is known: the live one
+    already read, else the event's, else read live now (an event that names
+    no pull request: a check run, a re-run)."""
+    for pull in (live, _event_pull(event)):
+        if _head_repo(pull):
+            return pull
+    return _live_pull(slug, number)
+
+
+def _from_fork(slug: str, pull: dict) -> bool:
+    """Whether the pull request's head is in another repository (or unknown)."""
+    repo = _head_repo(pull)
+    return not isinstance(repo, str) or repo.lower() != slug.lower()
+
+
+DRAFT_TITLE = "Draft pull request — nothing to fix yet"
+
+
+def _draft_decision(*, fork: bool = False) -> Decision:
+    # Still a failing verdict: a required job that is skipped or green on a
+    # draft would count as a pass once the draft is marked ready. Only the
+    # words say it is expected. A same-repository draft needs no re-run by
+    # hand (no button offered); a fork's keeps it, for its maintainer.
+    then = (
+        "it, and this gate re-runs on its own. You don't need to re-run it."
+        if not fork
+        else f"it. {FORK_RERUN_NOTE}"
+    )
     return Decision(
         outcome=PENDING,
-        title="Draft pull request — AI review not started",
+        title=DRAFT_TITLE,
         summary=(
-            "- Cursor Bugbot does not review draft pull requests, so the gate "
-            "cannot pass yet.\n\n**What to do:**\n"
-            "- Mark the pull request **Ready for review**. Bugbot then reviews it.\n"
-            f"- {AUTO_RERUN_NOTE}"
+            "- This pull request is a draft. Cursor Bugbot does not review "
+            "drafts, so the gate cannot pass yet. Nothing is wrong with the "
+            "change.\n\n**What to do:**\n"
+            f"- Mark the pull request **Ready for review**. Bugbot then reviews {then}"
         ),
+        rerun_helps=fork,
     )
 
 
-def _with_rerun_hint(decision: Decision, wait_seconds: int) -> Decision:
+def _with_rerun_hint(
+    decision: Decision, wait_seconds: int, *, fork: bool = True
+) -> Decision:
     """Say the run has stopped, and link the button that re-runs it.
 
     A ruleset-required gate re-runs only on a push, not on an approval or a late
@@ -1348,15 +1413,19 @@ def _with_rerun_hint(decision: Decision, wait_seconds: int) -> Decision:
     if decision.outcome == PENDING and wait_seconds > 0:
         notes.append(
             f"The gate stopped waiting after {wait_seconds // 60} minutes. "
-            f"{AUTO_RERUN_NOTE}"
+            f"{FORK_RERUN_NOTE if fork else AUTO_RERUN_NOTE}"
         )
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
     repo, run = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
     if repo and run:
+        link = f"[Re-run the gate]({server}/{repo}/actions/runs/{run})"
         notes.append(
-            f"[Re-run the gate]({server}/{repo}/actions/runs/{run}) with "
-            f"“Re-run jobs” after an approval or a finished review. A push "
-            f"re-runs it automatically."
+            f"{link} with “Re-run jobs” once the review is in. A push re-runs "
+            f"it too."
+            if fork
+            else f"{link} with “Re-run jobs”, or comment `/ai-gate check`, "
+            f"only if it has not re-run itself a few minutes after the review "
+            f"landed or a person approved. A push re-runs it too."
         )
     if not notes:
         return decision
