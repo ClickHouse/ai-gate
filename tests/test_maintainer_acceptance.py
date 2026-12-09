@@ -128,7 +128,10 @@ def test_a_maintainer_reply_and_resolve_greens_reported_findings(mocker, login):
 def test_a_maintainer_resolve_without_a_reply_stays_red(mocker):
     _setup(mocker, NEUTRAL, _thread(resolved_by="maintainer"))
     assert cli.main(["gate"]) == 1
-    assert "resolved by @maintainer, which does not accept it" in _gate_comment()
+    body = _gate_comment()
+    assert "Resolved without a reply (1)" in body
+    assert "resolved by @maintainer" in body
+    assert "@maintainer: reply in each thread and resolve it again" in body
 
 
 def test_an_author_with_write_only_stays_red_with_a_reply(mocker):
@@ -219,6 +222,54 @@ def test_a_clean_rerun_does_not_clear_an_authors_own_dismissal(mocker):
 def test_a_clean_rerun_does_not_clear_a_finding_bugbot_resolved_itself(mocker):
     _setup(mocker, NEUTRAL_THEN_CLEAN, _thread(resolved_by="cursor"))
     assert cli.main(["gate"]) == 1
+
+
+def test_a_finding_the_reviewer_resolved_on_an_earlier_commit_is_withdrawn(mocker):
+    # The reviewer resolved its own finding of an earlier commit once a later
+    # push fixed it: a new push starts fresh, so only this commit's finding,
+    # which a maintainer accepted, is judged.
+    _setup(
+        mocker,
+        NEUTRAL,
+        _thread(resolved_by="cursor[bot]", commit="0ld"),
+        _thread(resolved_by="maintainer", replies=["maintainer"]),
+    )
+    assert cli.main(["gate"]) == 0
+
+
+def test_the_reviewer_resolving_its_finding_on_this_commit_is_not_withdrawn(mocker):
+    # The same code re-reviewed clean does not clear what an earlier run found.
+    _setup(mocker, NEUTRAL_THEN_CLEAN, _thread(resolved_by="cursor[bot]"))
+    assert cli.main(["gate"]) == 1
+
+
+def test_a_person_with_the_reviewers_name_does_not_withdraw_a_finding(mocker):
+    # Only the App's own resolve carries ``[bot]``; a user login cannot.
+    _setup(
+        mocker,
+        NEUTRAL,
+        _thread(resolved_by="cursor", commit="0ld"),
+        _thread(resolved_by="maintainer", replies=["maintainer"]),
+    )
+    assert cli.main(["gate"]) == 1
+    assert "found on `0ld`" in _gate_comment()
+
+
+def test_not_accepted_findings_are_grouped_by_what_fixes_them(mocker):
+    _setup(
+        mocker,
+        NEUTRAL,
+        _thread(resolved_by="maintainer", path="a.py"),
+        _thread(resolved_by="dev", replies=["dev"], path="b.py"),
+        author="dev",
+    )
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "Resolved without a reply (1)" in body
+    assert "@maintainer: reply in each thread and resolve it again" in body
+    assert "without the maintain or admin role (1).** @dev has write access" in body
+    no_reply, no_role = body.index("a.py"), body.index("b.py")
+    assert body.index("Resolved without a reply") < no_reply < no_role
 
 
 def test_a_clean_rerun_does_not_clear_an_open_finding(mocker):
@@ -1157,3 +1208,31 @@ def test_an_unreadable_resolver_role_is_transient_only_when_the_read_failed(
     )
     assert not judged.greened and judged.decision.outcome != SUCCESS
     assert judged.decision.transient is transient
+
+
+def test_an_unreadable_role_is_said_apart_and_never_shown_as_access():
+    """A failed role read is no statement about the resolver's access."""
+    from aigate import threads
+
+    def finding(resolver: str, path: str) -> threads.ObservedFinding:
+        return threads.ObservedFinding(
+            thread_id=path,
+            path=path,
+            is_resolved=True,
+            is_outdated=False,
+            resolved_by_login=resolver,
+            author_login="cursor",
+            repliers=frozenset({resolver}),
+        )
+
+    lines = cli._not_accepted_groups(
+        [finding("lead", "a.py"), finding("dev", "b.py")],
+        {"lead": cli.ROLE_UNREADABLE, "dev": "write"},
+        None,
+    )
+    body = "\n".join(lines)
+    assert "\0" not in body and "unreadable access" not in body
+    assert "@dev has write access" in body and "@lead has" not in body
+    assert "the resolver's role could not be read (1)" in body
+    assert "GitHub did not return the repository role of @lead" in body
+    assert body.index("b.py") < body.index("could not be read") < body.index("a.py")

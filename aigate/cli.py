@@ -23,6 +23,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from . import carry, codeowners, escalation, github, reviewers, threads
 from .gate import (
@@ -75,6 +76,38 @@ _CHECK_STATE = {
     FAILURE: ("completed", "failure"),
     PENDING: ("in_progress", None),
 }
+
+
+def _annotation_text(text: str) -> str:
+    # Workflow-command escaping for an annotation's message.
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _error_annotation(decision: Decision) -> str:
+    """One ``::error`` line: the verdict's title and its first step to take."""
+    steps = decision.summary.split("**What to do:**", 1)
+    first = next(
+        (
+            line.strip()[2:]
+            for line in (steps[1] if len(steps) == 2 else "").splitlines()
+            if line.strip().startswith("- ")
+        ),
+        "",
+    )
+    message = f"{decision.title}. {first}" if first else decision.title
+    return f"::error title={CHECK_RUN_NAME}::{_annotation_text(message)}"
+
+
+def _evaluated_stamp(head_sha: str) -> str:
+    """Which run a comment describes: its attempt, time and commit.
+
+    Empty outside Actions (no run attempt to name).
+    """
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+    if not attempt.isdigit():
+        return ""
+    when = datetime.now(UTC).strftime("%H:%M UTC")
+    return f"Attempt {attempt} · evaluated {when} on `{head_sha[:8]}`"
 
 
 def _step_summary(text: str) -> None:
@@ -304,6 +337,25 @@ def _on_head(finding: threads.ObservedFinding, head_sha: str | None) -> bool:
     return bool(head_sha) and finding.commit_oid == str(head_sha).lower()
 
 
+def _withdrawn_by_reviewer(
+    finding: threads.ObservedFinding, head_sha: str | None
+) -> bool:
+    """Return True if the reviewer App resolved its own finding of an earlier commit.
+
+    Only the App can resolve as itself: ``resolvedBy`` keeps the ``[bot]``
+    suffix no person's login can have. A finding on ``head_sha`` itself is
+    never withdrawn this way: a re-review of the same code that comes back
+    clean does not clear what an earlier run found.
+    """
+    login = finding.resolved_by_login or ""
+    return (
+        finding.commit_oid is not None
+        and not _on_head(finding, head_sha)
+        and login.casefold().endswith("[bot]")
+        and threads._same_actor(login, finding.author_login)
+    )
+
+
 # What a Bugbot run found is read from its last result line, matched whole
 # (``aigate.gate.bugbot_result``).
 # Conclusions a reviewer reports findings with: Bugbot concludes ``neutral``,
@@ -466,10 +518,14 @@ def _with_accepted_findings(
     ]
     # Resolved on the current code; on this commit itself, outdated too (only
     # the base moved), so retargeting cannot take a finding out of judging.
+    # A finding of an earlier commit that the reviewer itself resolved is
+    # withdrawn: a new push starts fresh, and the reviewer judged it fixed.
     current = [
         f
         for f in findings
-        if f.is_resolved and (not f.is_outdated or _on_head(f, head))
+        if f.is_resolved
+        and (not f.is_outdated or _on_head(f, head))
+        and not _withdrawn_by_reviewer(f, head)
     ]
     if reported.unknown or reported.near_cap:
         # Cannot tell what was reported: never green from here.
@@ -567,16 +623,7 @@ def _with_accepted_findings(
         )
     else:
         lines.append("- " + decision.summary.splitlines()[0].lstrip("- "))
-    for f in not_accepted[:10]:
-        where = safe_inline(f.path) if f.path else "comment"
-        shown = f"[{where}]({f.url})" if f.url else where
-        who = f"@{f.resolved_by_login}" if f.resolved_by_login else "someone"
-        lines.append(
-            f"- {shown}: resolved by {who}, which does not accept it (needs a "
-            f"maintainer's reply and resolve)."
-        )
-    if len(not_accepted) > 10:
-        lines.append(f"- …and {len(not_accepted) - 10} more not accepted")
+    lines.extend(_not_accepted_groups(not_accepted, roles, head))
     steps = [
         "Fix the findings and push: the reviewer re-reviews the new commit.",
         _accept_step(),
@@ -592,6 +639,94 @@ def _with_accepted_findings(
         summary=summary,
         findings_on_head=True,
     )
+
+
+# How many findings each group of the not-accepted list names.
+NOT_ACCEPTED_SHOWN = 10
+
+
+def _not_accepted_groups(
+    not_accepted: list[threads.ObservedFinding],
+    roles: dict[str, str | None],
+    head_sha: str | None,
+) -> list[str]:
+    """The findings not accepted, grouped by why, each group with its next step.
+
+    Display only: the verdict is ``not_accepted`` itself. ``roles`` holds the
+    resolvers' roles ``_maintainer_accepted`` read.
+    """
+    no_reply: list[threads.ObservedFinding] = []
+    no_role: list[threads.ObservedFinding] = []
+    # A resolver whose role GitHub did not return (a failed read, not an
+    # answer): that is no statement about their access, so it is said apart,
+    # and the ``ROLE_UNREADABLE`` sentinel itself is never shown.
+    unreadable: list[threads.ObservedFinding] = []
+    for f in not_accepted:
+        if f.resolved_by_login and not f.replied_by(f.resolved_by_login):
+            no_reply.append(f)
+        elif (
+            f.resolved_by_login
+            and roles.get(f.resolved_by_login.casefold()) == ROLE_UNREADABLE
+        ):
+            unreadable.append(f)
+        else:
+            no_role.append(f)
+
+    def shown(f: threads.ObservedFinding) -> str:
+        where = safe_inline(f.path) if f.path else "comment"
+        link = f"[{where}]({f.url})" if f.url else where
+        if f.commit_oid and head_sha and not _on_head(f, head_sha):
+            link += f" (found on `{f.commit_oid[:8]}`, still on the current code)"
+        who = f"@{f.resolved_by_login}" if f.resolved_by_login else "someone"
+        return f"  - {link}, resolved by {who}"
+
+    def names(group: list[threads.ObservedFinding]) -> str:
+        return ", ".join(
+            sorted({f"@{f.resolved_by_login}" for f in group if f.resolved_by_login})
+        )
+
+    no_role_who = ", ".join(
+        sorted(
+            {
+                f"@{f.resolved_by_login} has "
+                f"{roles.get(f.resolved_by_login.casefold()) or 'no'} access"
+                for f in no_role
+                if f.resolved_by_login
+            }
+        )
+    )
+    out: list[str] = []
+    for group, label, explanation in (
+        (
+            no_reply,
+            f"Resolved without a reply ({len(no_reply)}).",
+            f"A resolve alone does not accept a finding: whoever resolves it "
+            f"also replies in the thread with why it is wrong. "
+            f"{names(no_reply)}: reply in each thread and resolve it again (a "
+            f"maintain or admin role is needed; the author counts).",
+        ),
+        (
+            no_role,
+            f"Resolved without the maintain or admin role ({len(no_role)}).",
+            f"{no_role_who or 'GitHub does not say who resolved them'}. A "
+            f"maintainer (maintain or admin role) replies in the thread and "
+            f"resolves it instead.",
+        ),
+        (
+            unreadable,
+            f"Resolved, but the resolver's role could not be read ({len(unreadable)}).",
+            f"GitHub did not return the repository role of {names(unreadable)} "
+            f"just now, so these could not be checked. Nothing needs to change "
+            f"in the threads: re-run the gate.",
+        ),
+    ):
+        if not group:
+            continue
+        out.append(f"- **{label}** {explanation}")
+        out.extend(shown(f) for f in group[:NOT_ACCEPTED_SHOWN])
+        if len(group) > NOT_ACCEPTED_SHOWN:
+            out.append(f"  - …and {len(group) - NOT_ACCEPTED_SHOWN} more")
+    return out
 
 
 def _resolvers(findings: list[threads.ObservedFinding]) -> tuple[str, ...]:
@@ -1398,6 +1533,10 @@ def cmd_gate(args: argparse.Namespace) -> int:
     if drafted and os.environ.get("GITHUB_ACTIONS") == "true":
         # A notice, not an error, in the run's log: red by design.
         print(f"::notice title={CHECK_RUN_NAME}::{DRAFT_TITLE}")
+    elif not decision.ok and os.environ.get("GITHUB_ACTIONS") == "true":
+        # Shown at the top of the job page, where clicking the red check
+        # lands: the reason and the first thing to do, not buried in the log.
+        print(_error_annotation(decision))
     check_run_id, reused = _publish_gate_check(
         slug, pull.head_sha, decision.outcome, decision.title, decision.summary
     )
@@ -1865,6 +2004,9 @@ def _post_gate_comment(
     if outcome == SUCCESS and not via_human_fallback and existing_id is None:
         return
     body = f"{GATE_COMMENT_MARKER}\n### AI review gate — {title}\n\n{summary}"
+    stamp = _evaluated_stamp(head_sha)
+    if stamp and not via_human_fallback:
+        body += f"\n\n<sub>{stamp}</sub>"
     if via_human_fallback:
         body += (
             f"\n\n_Evaluated at `{head_sha[:8]}`. This required workflow does "

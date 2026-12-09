@@ -819,7 +819,7 @@ def test_red_gate_links_each_unresolved_finding(mocker):
     # is named as not accepted instead.
     open_block = body[body.index("Unresolved findings") :].split("\n\n")[0]
     assert "src/b.rs" not in open_block
-    assert "[`src/b.rs`](https://x/2): resolved by someone" in body
+    assert "[`src/b.rs`](https://x/2), resolved by someone" in body
     # The list sits above the steps, not after them.
     assert body.index("Unresolved findings") < body.index("**What to do:**")
 
@@ -1100,7 +1100,8 @@ def test_all_threads_resolved_by_no_maintainer_says_they_are_not_accepted(mocker
     assert cli.main(["gate"]) == 1
     body = _gate_comment()
     assert "AI review findings not accepted" in body
-    assert "resolved by someone, which does not accept it" in body
+    assert "resolved by someone" in body
+    assert "GitHub does not say who resolved them" in body
     assert "a maintainer of the repository" in body
     # Not the "all threads resolved, ask for a fresh review" step: a re-run
     # without a push no longer clears findings on the same commit.
@@ -1884,3 +1885,35 @@ def test_a_failure_to_record_never_fails_the_call(mocker):
     assert github.call_timing()["calls"]["rest"] == 1
     assert github.call_timing()["ms"]["rest"] >= 0  # still counted in the total
     github.reset_call_counts()
+
+
+# --- what a red run says where people look -----------------------------------
+
+
+def test_a_red_verdict_puts_its_reason_and_first_step_on_the_job_page():
+    decision = cli.Decision(
+        outcome="failure",
+        title="AI review findings not accepted",
+        summary="- 50% of it\n\n**What to do:**\n- Fix the findings and push.\n- Or not.",
+    )
+    assert cli._error_annotation(decision) == (
+        "::error title=ai-review-gate::AI review findings not accepted. "
+        "Fix the findings and push."
+    )
+
+
+def test_an_annotation_is_escaped_and_works_without_steps():
+    decision = cli.Decision(outcome="failure", title="100%\nred", summary="")
+    assert (
+        cli._error_annotation(decision) == "::error title=ai-review-gate::100%25%0Ared"
+    )
+
+
+def test_the_comment_names_its_attempt_and_commit(monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    stamp = cli._evaluated_stamp("e5c1591cdaafb75aa0a7b0c5408923e5ee1abf8b")
+    assert stamp.startswith("Attempt 3 · evaluated ") and stamp.endswith(
+        "UTC on `e5c1591c`"
+    )
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT")
+    assert cli._evaluated_stamp("e5c1591c") == ""
