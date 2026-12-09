@@ -790,9 +790,7 @@ def test_a_team_the_token_cannot_read_is_a_verdict_not_a_retry(mocker):
         mocker,
         policy=POLICY,
         paths=["src/payments/charge.py"],
-        reviews=[
-            {"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": HEAD}
-        ],
+        reviews=[_approval("reviewer")],
     )
     mocker.patch.object(
         github,
@@ -810,3 +808,17 @@ def test_a_team_the_token_cannot_read_is_a_verdict_not_a_retry(mocker):
     pull = github.PullRef(1, HEAD, "main", OPENED)
     decision = cli.evaluate("example-org/r", pull, "cursor[bot]")
     assert decision.transient is False and decision.rerun_helps is False
+
+
+def test_pre_retarget_approval_does_not_satisfy_policy(mocker):
+    _setup(
+        mocker,
+        policy=POLICY,
+        paths=["src/payments/charge.py"],
+        reviews=[_approval("reviewer")],  # submitted at 2026-10-19T10:00:00Z
+    )
+    mocker.patch.object(github, "team_members", return_value=frozenset({"reviewer"}))
+    mocker.patch.object(github, "last_base_change", return_value="2026-10-19T11:00:00Z")
+    assert cli.main(["gate"]) == 1
+    mocker.patch.object(github, "last_base_change", return_value="2026-10-19T09:00:00Z")
+    assert cli.main(["gate"]) == 0

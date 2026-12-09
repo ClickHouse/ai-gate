@@ -608,8 +608,13 @@ def test_human_fallback_success_still_posts_a_comment_with_no_prior_one(mocker, 
     assert cli.main(["gate"]) == 0
     assert create.call_count == 1
     body = create.call_args.args[2]
-    assert "standing in for the AI review" in body
-    assert "reviewer" in body
+    assert "@reviewer" in body
+    if ai == FAILURE:
+        # FAILURE with no summary is an unknown wording: count cannot be claimed as 0.
+        assert "could not be determined" in body
+    else:
+        assert "0 AI review findings were left open" in body
+    assert "overrides the AI review" in body
 
 
 def test_human_fallback_comment_names_its_head_and_warns_it_can_go_stale(mocker):
@@ -667,7 +672,8 @@ def test_policy_success_after_human_fallback_still_names_the_fallback(mocker):
     )
     assert cli.main(["gate"]) == 0
     body = _gate_comment()
-    assert "standing in for the AI review" in body
+    assert "@reviewer" in body
+    assert "overrides the AI review" in body
     assert "escalation requirements met" in body
     # The policy's "AI review passed" title would contradict the fallback.
     assert "AI review passed" not in body
@@ -680,6 +686,7 @@ def test_policy_success_after_human_fallback_still_names_the_fallback(mocker):
         (_approval("reviewer", sha="old"), "write"),  # approves a stale commit
         (_approval("reviewer", kind="Bot"), "write"),  # a bot, not a human
         (_approval("reviewer", state="COMMENTED"), "write"),  # not an approval
+        (_approval("reviewer", state="DISMISSED"), "write"),  # dismissed
         (_approval("reviewer"), "triage"),  # cannot merge, so cannot stand in
         (_approval("reviewer"), "read"),
         (_approval("reviewer"), None),
@@ -692,6 +699,289 @@ def test_human_fallback_rejects_unqualified_approvals(mocker, review, role):
     mocker.patch.object(github, "pull_reviews", return_value=[review])
     mocker.patch.object(github, "repo_role", return_value=role)
     assert cli.main(["gate"]) == 1
+
+
+def test_changes_requested_by_someone_else_does_not_block_an_approval(mocker):
+    # One qualifying approval overrides the AI review. Another person's
+    # CHANGES_REQUESTED is GitHub's own review rule, not this gate's.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot("cancelled"))
+    mocker.patch.object(
+        github,
+        "pull_reviews",
+        return_value=[
+            _approval("reviewer"),
+            _approval("other", state="CHANGES_REQUESTED", at="2026-12-09T12:05:00Z"),
+        ],
+    )
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "@reviewer" in body and "@other" not in body
+    assert "0 AI review findings were left open" in body
+    assert post.call_args.args[5] == "Human approval in place of AI review"
+    assert "overrides the AI review" in post.call_args.args[6]
+
+
+def test_pre_retarget_approval_does_not_override_post_retarget_findings(mocker):
+    # GitHub does not dismiss reviews when the base branch changes; an approval
+    # given before retargeting must not override findings on the new diff.
+    _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot_found(1))
+    mocker.patch.object(
+        github,
+        "pull_reviews",
+        return_value=[_approval("reviewer", at="2026-11-10T12:00:00Z")],
+    )
+    mocker.patch.object(github, "last_base_change", return_value="2026-11-10T12:05:00Z")
+    assert cli.main(["gate"]) == 1
+    # An approval submitted after the retarget does override.
+    mocker.patch.object(
+        github,
+        "pull_reviews",
+        return_value=[_approval("reviewer", at="2026-11-10T12:10:00Z")],
+    )
+    assert cli.main(["gate"]) == 0
+
+
+def test_human_approval_overrides_open_findings_under_escalation_policy_while_enforcing_named_requirements(
+    mocker,
+):
+    # Real _enforce (not mocked): a qualifying human approval overrides open
+    # findings under a policy: block, while named policy requirements
+    # (security_dismissal_reviewers, escalation_paths, tier-3) stay enforced.
+    def _open_thread(path: str) -> dict:
+        return {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "author": {"login": "author"},
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": False},
+                            "nodes": [
+                                {
+                                    "id": f"T_{path}",
+                                    "isResolved": False,
+                                    "isOutdated": False,
+                                    "path": path,
+                                    "resolvedBy": None,
+                                    "comments": {
+                                        "nodes": [
+                                            {
+                                                "author": {"login": "cursor"},
+                                                "url": "https://example.com/t1",
+                                                "originalCommit": {"oid": "abc"},
+                                            }
+                                        ]
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                }
+            }
+        }
+
+    policy_with_dismissal = (
+        "policy:\n"
+        "  escalation_paths:\n"
+        "    - paths: ['src/payments/**']\n"
+        "      reviewers: '@example-org/payments-owners'\n"
+        "  security_dismissal_reviewers: '@example-org/prodsec'\n"
+    )
+    teams = {
+        ("example-org", "prodsec"): frozenset({"carol"}),
+        ("example-org", "payments-owners"): frozenset({"dave"}),
+    }
+
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=policy_with_dismissal)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot_found(1))
+    mocker.patch.object(github, "changed_paths", return_value=["src/app.py"])
+    mocker.patch.object(
+        github, "review_threads", return_value=_open_thread("src/app.py")
+    )
+    mocker.patch.object(
+        github, "team_members", side_effect=lambda org, slug: teams[(org, slug)]
+    )
+
+    # 1. With security_dismissal_reviewers set, a write-access approver outside
+    #    that team is still blocked by the named requirement (not stuck PENDING).
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "Human sign-off required" in body
+    assert "@example-org/prodsec" in body
+    assert "Waiting for reviewer findings to be resolved" not in body
+
+    # 2. A member of security_dismissal_reviewers approving overrides the open
+    #    finding and turns the gate green, naming the approver and count.
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("carol")])
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "@carol" in body
+    assert "1 AI review finding was left open" in body
+    assert "overrides the AI review" in body
+    assert "escalation policy also satisfied" in post.call_args.args[5]
+
+    # 3. On an escalation path, prodsec alone is not enough: the path reviewer
+    #    must also approve.
+    mocker.patch.object(
+        github, "changed_paths", return_value=["src/payments/charge.py"]
+    )
+    mocker.patch.object(
+        github, "review_threads", return_value=_open_thread("src/payments/charge.py")
+    )
+    assert cli.main(["gate"]) == 1
+    assert "@example-org/payments-owners" in _gate_comment()
+    mocker.patch.object(
+        github,
+        "pull_reviews",
+        return_value=[_approval("carol"), _approval("dave")],
+    )
+    assert cli.main(["gate"]) == 0
+
+    # 4. Without security_dismissal_reviewers, any qualifying write-access
+    #    human overrides an open finding off escalation paths (and satisfies
+    #    tier-3), while escalation_paths still requires its named reviewer.
+    policy_paths_only = (
+        "policy:\n"
+        "  escalation_paths:\n"
+        "    - paths: ['src/payments/**']\n"
+        "      reviewers: '@example-org/payments-owners'\n"
+    )
+    mocker.patch.object(github, "read_config_text", return_value=policy_paths_only)
+    mocker.patch.object(github, "changed_paths", return_value=["infra/aws/main.tf"])
+    mocker.patch.object(
+        github, "review_threads", return_value=_open_thread("infra/aws/main.tf")
+    )
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "@reviewer" in body
+    assert "1 AI review finding was left open" in body
+    assert "Risk tier 3" in body
+
+    mocker.patch.object(
+        github, "changed_paths", return_value=["src/payments/charge.py"]
+    )
+    mocker.patch.object(
+        github, "review_threads", return_value=_open_thread("src/payments/charge.py")
+    )
+    assert cli.main(["gate"]) == 1
+    assert "@example-org/payments-owners" in _gate_comment()
+
+
+def test_human_fallback_does_not_claim_zero_when_findings_were_deleted_or_truncated(
+    mocker,
+):
+    # Deleted threads: Bugbot reported 2 findings, 0 threads remain.
+    _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot_found(2))
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "could not be determined" in body
+    assert "0 AI review findings were left open" not in body
+
+    # Truncated threads (> MAX_REVIEW_THREADS).
+    mocker.patch.object(
+        github,
+        "review_threads",
+        return_value={
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "author": {"login": "author"},
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": True},
+                            "nodes": [],
+                        },
+                    }
+                }
+            }
+        },
+    )
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "could not be determined" in body
+    assert "0 AI review findings were left open" not in body
+
+
+def test_human_fallback_counts_open_findings_when_a_second_reviewer_also_failed(mocker):
+    # Bugbot reported findings AND a second required reviewer failed, so
+    # findings_only is False and _with_open_findings supplies the count.
+    from aigate.reviewers import Reviewer
+
+    _patch_event(mocker)
+    mocker.patch.dict(
+        REVIEWERS,
+        {
+            "second": Reviewer(
+                key="second",
+                label="Second",
+                app_slug="second-bot",
+                check_name="Second Review",
+                has_threads=False,
+            )
+        },
+    )
+    mocker.patch.object(
+        github, "read_config_text", return_value="reviewers: [bugbot, second]\n"
+    )
+    mocker.patch.object(
+        github,
+        "signals_for",
+        return_value=[
+            *_bugbot_found(2),
+            Signal(
+                app_slug="second-bot",
+                name="Second Review",
+                conclusion=FAILURE,
+            ),
+        ],
+    )
+    mocker.patch.object(
+        github,
+        "review_threads",
+        return_value={
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "author": {"login": "author"},
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": False},
+                            "nodes": [
+                                {
+                                    "id": f"T{i}",
+                                    "isResolved": False,
+                                    "isOutdated": False,
+                                    "path": f"src/f{i}.py",
+                                    "resolvedBy": None,
+                                    "comments": {
+                                        "nodes": [
+                                            {
+                                                "author": {"login": "cursor"},
+                                                "url": f"https://example.com/t{i}",
+                                                "originalCommit": {"oid": "abc"},
+                                            }
+                                        ]
+                                    },
+                                }
+                                for i in (1, 2)
+                            ],
+                        },
+                    }
+                }
+            }
+        },
+    )
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "2 AI review findings were left open" in body
 
 
 def test_human_fallback_counts_only_the_latest_stance(mocker):

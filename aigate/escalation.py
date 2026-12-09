@@ -33,6 +33,7 @@ reviewer's latest stance and was given on the head commit.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 
 from .codeowners import is_eligible_resolver
@@ -64,34 +65,98 @@ def state_of(verdict: FindingVerdict) -> State:
     return State.DISMISSED
 
 
+def _parse_iso_utc(stamp: object) -> datetime | None:
+    """Parse an ISO 8601 timestamp with a timezone offset, or return ``None``."""
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else None
+
+
+def approving_reviews(
+    reviews: list[dict],
+    *,
+    head_sha: str,
+    pr_author: str | None,
+    not_before: str | None = None,
+) -> list[dict]:
+    """Return each non-author human's latest review when it approves ``head_sha``.
+
+    ``reviews`` is the REST ``pulls/{n}/reviews`` list. Only ``User`` accounts
+    count (bots, mannequins and missing user types never do), the pull request
+    author never counts (and an unknown author fails closed), and when
+    ``not_before`` is given (e.g. ``last_base_change``), only an approval
+    submitted strictly after it counts.
+    """
+    if not pr_author or not head_sha:
+        return []
+    cutoff: datetime | None = None
+    if not_before is not None:
+        cutoff = _parse_iso_utc(not_before)
+        if cutoff is None:
+            return []
+    wanted_sha = head_sha.lower()
+    author_lower = pr_author.lower()
+    latest: dict[str, tuple[tuple[float, int], dict]] = {}
+    for review in reviews:
+        if not isinstance(review, dict):
+            continue
+        user = review.get("user") or {}
+        if not isinstance(user, dict):
+            continue
+        login = user.get("login")
+        if not isinstance(login, str) or not login or user.get("type") != "User":
+            continue
+        if login.lower() == author_lower:
+            continue
+        if review.get("state") not in _STANCES:
+            continue
+        submitted = _parse_iso_utc(review.get("submitted_at"))
+        raw_id = review.get("id")
+        review_id = (
+            raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
+        )
+        key = (
+            submitted.timestamp() if submitted is not None else float("-inf"),
+            review_id,
+        )
+        prev = latest.get(login.lower())
+        if prev is None or key >= prev[0]:
+            latest[login.lower()] = (key, review)
+    out: list[dict] = []
+    for _, r in latest.values():
+        if r.get("state") != APPROVED:
+            continue
+        if str(r.get("commit_id") or "").lower() != wanted_sha:
+            continue
+        if cutoff is not None:
+            submitted = _parse_iso_utc(r.get("submitted_at"))
+            if submitted is None or submitted <= cutoff:
+                continue
+        out.append(r)
+    return out
+
+
 def approving_logins(
-    reviews: list[dict], *, head_sha: str, pr_author: str | None
+    reviews: list[dict],
+    *,
+    head_sha: str,
+    pr_author: str | None,
+    not_before: str | None = None,
 ) -> list[str]:
     """Return logins of non-author humans whose latest stance approves ``head_sha``.
 
     ``reviews`` is the REST ``pulls/{n}/reviews`` list. Bots and the pull
     request author never count.
     """
-    latest: dict[str, tuple[tuple[str, int], dict]] = {}
-    for review in reviews:
-        if not isinstance(review, dict):
-            continue
-        user = review.get("user") or {}
-        login = user.get("login")
-        if not login or user.get("type") == "Bot":
-            continue
-        if pr_author is not None and login.lower() == pr_author.lower():
-            continue
-        if review.get("state") not in _STANCES:
-            continue
-        key = (review.get("submitted_at") or "", int(review.get("id") or 0))
-        prev = latest.get(login.lower())
-        if prev is None or key >= prev[0]:
-            latest[login.lower()] = (key, review)
     return [
         r["user"]["login"]
-        for _, r in latest.values()
-        if r.get("state") == APPROVED and r.get("commit_id") == head_sha
+        for r in approving_reviews(
+            reviews, head_sha=head_sha, pr_author=pr_author, not_before=not_before
+        )
     ]
 
 
@@ -134,14 +199,20 @@ def requirements_for(
     findings: list[ObservedFinding],
     verdicts: list[FindingVerdict],
     changed_paths: tuple[str, ...] | list[str] = (),
+    *,
+    override_open_findings: bool = False,
 ) -> tuple[list[Requirement], list[str], list[str]]:
     """Return ``(requirements, problems, waiting)`` before approvals are applied.
 
     ``problems`` are findings that cannot pass as they stand (a dismissal with
     no ``security_dismissal_reviewers`` and no eligible owner). ``waiting`` are
-    findings still open. Escalation paths apply to ``changed_paths`` as well as
-    to findings, so an edited sensitive file needs its sign-off even when the
-    AI review found nothing there.
+    findings still open; when ``override_open_findings`` is true (a qualifying
+    human approved the head), open findings do not wait — if
+    ``security_dismissal_reviewers`` is configured, they still require that
+    named sign-off, and ``escalation_paths`` / tier requirements still apply.
+    Escalation paths apply to ``changed_paths`` as well as to findings, so an
+    edited sensitive file needs its sign-off even when the AI review found
+    nothing there.
     """
     requirements: list[Requirement] = list(
         _escalation_requirements(policy, findings, changed_paths)
@@ -160,7 +231,16 @@ def requirements_for(
         shown = safe_inline(where)
         state = state_of(verdict)
         if state is State.UNRESOLVED:
-            waiting.append(f"{shown}: finding still open")
+            if override_open_findings:
+                req = _dismissal_requirement(
+                    policy,
+                    where,
+                    reason="open finding overridden by human approval",
+                )
+                if req is not None:
+                    add(req)
+            else:
+                waiting.append(f"{shown}: finding still open")
         elif state is State.DISMISSED:
             req = _dismissal_requirement(policy, where)
             if req is not None:
@@ -209,13 +289,15 @@ def _escalation_requirements(
     return reqs
 
 
-def _dismissal_requirement(policy: GatePolicy, where: str) -> Requirement | None:
+def _dismissal_requirement(
+    policy: GatePolicy, where: str, *, reason: str = "finding dismissed, not fixed"
+) -> Requirement | None:
     # Rule 1. Without security_dismissal_reviewers, the ledger verdict decides.
     if not policy.security_dismissal_reviewers:
         return None
     return Requirement(
         policy.security_dismissal_reviewers,
-        f"{safe_inline(where)}: finding dismissed, not fixed",
+        f"{safe_inline(where)}: {reason}",
     )
 
 
@@ -227,10 +309,16 @@ def evaluate(
     verdicts: list[FindingVerdict],
     approvals: list[Approval],
     changed_paths: tuple[str, ...] | list[str] = (),
+    override_open_findings: bool = False,
 ) -> Decision:
     """Fold findings, tier and approvals into the gate decision (fail closed)."""
     requirements, problems, waiting = requirements_for(
-        policy, tier_result, findings, verdicts, changed_paths
+        policy,
+        tier_result,
+        findings,
+        verdicts,
+        changed_paths,
+        override_open_findings=override_open_findings,
     )
 
     lines = [f"Risk tier {tier_result.tier}: {'; '.join(tier_result.reasons)}"]

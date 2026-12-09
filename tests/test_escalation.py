@@ -94,6 +94,86 @@ def test_bot_approval_never_counts() -> None:
     )
 
 
+def test_non_user_types_and_unknown_author_never_count() -> None:
+    for kind in ("Bot", "Mannequin", "Organization", "", None):
+        review = _review("bob", "APPROVED")
+        review["user"] = {
+            "login": "bob",
+            **({"type": kind} if kind is not None else {}),
+        }
+        assert approving_logins([review], head_sha=HEAD, pr_author="a") == []
+    assert (
+        approving_logins([_review("bob", "APPROVED")], head_sha=HEAD, pr_author=None)
+        == []
+    )
+    assert (
+        approving_logins([_review("bob", "APPROVED")], head_sha=HEAD, pr_author="")
+        == []
+    )
+
+
+def test_commit_id_matches_case_insensitively() -> None:
+    assert approving_logins(
+        [_review("bob", "APPROVED", commit=HEAD.upper())], head_sha=HEAD, pr_author="a"
+    ) == ["bob"]
+
+
+def test_not_before_rejects_pre_retarget_approvals() -> None:
+    cutoff = "2026-10-19T10:00:00Z"
+    assert (
+        approving_logins(
+            [_review("bob", "APPROVED", at="2026-10-19T09:59:59Z")],
+            head_sha=HEAD,
+            pr_author="a",
+            not_before=cutoff,
+        )
+        == []
+    )
+    assert (
+        approving_logins(
+            [_review("bob", "APPROVED", at=cutoff)],
+            head_sha=HEAD,
+            pr_author="a",
+            not_before=cutoff,
+        )
+        == []
+    )
+    assert approving_logins(
+        [_review("bob", "APPROVED", at="2026-10-19T10:00:01Z")],
+        head_sha=HEAD,
+        pr_author="a",
+        not_before=cutoff,
+    ) == ["bob"]
+    # Unparseable cutoff or missing submitted_at fails closed.
+    assert (
+        approving_logins(
+            [_review("bob", "APPROVED", at="2026-10-19T10:00:01Z")],
+            head_sha=HEAD,
+            pr_author="a",
+            not_before="not-a-timestamp",
+        )
+        == []
+    )
+    assert (
+        approving_logins(
+            [_review("bob", "APPROVED", at="")],
+            head_sha=HEAD,
+            pr_author="a",
+            not_before=cutoff,
+        )
+        == []
+    )
+
+
+def test_latest_stance_compares_parsed_timestamps_across_formats() -> None:
+    # Fractional seconds vs Z and +00:00 vs Z must compare by instant, not text.
+    reviews = [
+        _review("bob", "APPROVED", at="2026-10-19T10:00:00Z", rid=2),
+        _review("bob", "CHANGES_REQUESTED", at="2026-10-19T10:00:00.500Z", rid=1),
+    ]
+    assert approving_logins(reviews, head_sha=HEAD, pr_author="a") == []
+
+
 def test_stale_approval_on_an_earlier_commit_does_not_count() -> None:
     # The approval predates the code (and any dismissals) on the head commit.
     assert (
@@ -273,6 +353,77 @@ def test_unresolved_finding_is_pending_unless_something_is_red() -> None:
     # A missing required approval outranks "waiting", as in gate.decide.
     d = evaluate(policy=POLICY, tier_result=INFRA, findings=f, verdicts=v, approvals=[])
     assert d.outcome == FAILURE
+
+
+def test_override_open_findings_clears_waiting_while_keeping_named_requirements() -> (
+    None
+):
+    f = [_finding("src/x.py", resolved=False)]
+    v = [_verdict("src/x.py", Disposition.UNRESOLVED)]
+    # Without security_dismissal_reviewers, overriding open findings passes.
+    no_sec = GatePolicy(
+        escalation_paths=(EscalationRule(paths=("auth/**",), reviewers=PRODSEC),)
+    )
+    assert (
+        evaluate(
+            policy=no_sec,
+            tier_result=CODE,
+            findings=f,
+            verdicts=v,
+            approvals=[Approval("bob", frozenset(), can_write=True)],
+            override_open_findings=True,
+        ).outcome
+        == SUCCESS
+    )
+    # With security_dismissal_reviewers, a non-member is still blocked, while a
+    # member passes.
+    red = evaluate(
+        policy=POLICY,
+        tier_result=CODE,
+        findings=f,
+        verdicts=v,
+        approvals=[Approval("bob", frozenset(), can_write=True)],
+        override_open_findings=True,
+    )
+    assert red.outcome == FAILURE and PRODSEC in red.summary
+    green = evaluate(
+        policy=POLICY,
+        tier_result=CODE,
+        findings=f,
+        verdicts=v,
+        approvals=[
+            Approval("carol", frozenset({"example-org/prodsec"}), can_write=True)
+        ],
+        override_open_findings=True,
+    )
+    assert green.outcome == SUCCESS
+    # Escalation paths still require their named reviewers even with override.
+    auth_f = [_finding("auth/login.py", resolved=False)]
+    auth_v = [_verdict("auth/login.py", Disposition.UNRESOLVED)]
+    assert (
+        evaluate(
+            policy=no_sec,
+            tier_result=CODE,
+            findings=auth_f,
+            verdicts=auth_v,
+            approvals=[Approval("bob", frozenset(), can_write=True)],
+            override_open_findings=True,
+        ).outcome
+        == FAILURE
+    )
+    assert (
+        evaluate(
+            policy=no_sec,
+            tier_result=CODE,
+            findings=auth_f,
+            verdicts=auth_v,
+            approvals=[
+                Approval("carol", frozenset({"example-org/prodsec"}), can_write=True)
+            ],
+            override_open_findings=True,
+        ).outcome
+        == SUCCESS
+    )
 
 
 def test_one_approval_can_satisfy_several_requirements() -> None:

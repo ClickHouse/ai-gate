@@ -176,8 +176,10 @@ def _human_fallback_approvers(slug: str, pull: github.PullRef) -> list[str]:
     """Non-author humans with write access whose latest review approves the head.
 
     Fails closed: an unreadable author means nobody qualifies (else the author's
-    own approval could count), and an unreadable role does not count. Raises
-    ``GitHubError`` only if the reviews cannot be listed.
+    own approval could count), an approval from before the base branch last
+    changed does not count (retargeting changes the diff without dismissing
+    reviews), and an unreadable role does not count. Raises ``GitHubError``
+    when the reviews or timeline cannot be read.
     """
     reviews = github.pull_reviews(slug, pull.number)
     try:
@@ -186,10 +188,18 @@ def _human_fallback_approvers(slug: str, pull: github.PullRef) -> list[str]:
         return []
     if not author:
         return []
-    approvers = []
-    for login in escalation.approving_logins(
+    candidates = escalation.approving_logins(
         reviews, head_sha=pull.head_sha, pr_author=author
-    ):
+    )
+    if not candidates:
+        return []
+    changed = github.last_base_change(slug, pull.number)
+    if changed is not None:
+        candidates = escalation.approving_logins(
+            reviews, head_sha=pull.head_sha, pr_author=author, not_before=changed
+        )
+    approvers = []
+    for login in candidates:
         try:
             role = github.repo_role(slug, login)
         except github.GitHubError:
@@ -199,13 +209,28 @@ def _human_fallback_approvers(slug: str, pull: github.PullRef) -> list[str]:
     return approvers
 
 
+def _findings_left_sentence(decision: Decision) -> str:
+    """How many findings an approval is overriding, for the green comment."""
+    if decision.findings_outstanding is None:
+        if decision.findings_on_head or decision.transient:
+            return "The number of open AI review findings could not be determined."
+        return "0 AI review findings were left open."
+    count = decision.findings_outstanding
+    word = "finding was" if count == 1 else "findings were"
+    sentence = f"{count} AI review {word} left open"
+    if count:
+        sentence += " (unresolved, or resolved by someone other than a maintainer)"
+    return sentence + "."
+
+
 def _with_human_fallback(
     slug: str, pull: github.PullRef, decision: Decision
 ) -> Decision:
     """Green a non-clean AI verdict when a qualifying human approved the head.
 
-    This is the fail-safe for a reviewer that is down, missing or wrong. A read
-    failure keeps the AI verdict.
+    The approval overrides the AI review: open findings, findings a bot
+    resolved, and findings resolved without a maintainer's reply do not keep
+    the gate red. A read failure keeps the AI verdict.
     """
     try:
         approvers = _human_fallback_approvers(slug, pull)
@@ -221,15 +246,18 @@ def _with_human_fallback(
                 f"in for the AI review (a new push needs a new approval)."
             ),
         )
+    names = ", ".join(f"@{login}" for login in sorted(approvers))
     return Decision(
         outcome=SUCCESS,
         title="Human approval in place of AI review",
         summary=(
-            f"Approved on the head commit by {', '.join(sorted(approvers))} "
-            f"(write access, not the author), standing in for the AI review:"
-            f"\n\n{decision.summary}"
+            f"Approved on the head commit by {names} "
+            f"(write access, not the author). "
+            f"{_findings_left_sentence(decision)} "
+            f"That approval overrides the AI review."
         ),
         via_human_fallback=True,
+        findings_outstanding=decision.findings_outstanding,
     )
 
 
@@ -536,7 +564,11 @@ def _with_accepted_findings(
         # left no thread on this commit: an error or timeout, not findings.
         # A later clean run stands; the reviewer's own red stays red (threads
         # of earlier commits cannot green it).
-        return decision
+        return (
+            decision
+            if sticky
+            else dataclasses.replace(decision, findings_outstanding=len(open_))
+        )
 
     if sticky and not open_ and not current:
         # Findings were reported on this very commit, yet none of the
@@ -557,7 +589,11 @@ def _with_accepted_findings(
             # Sticky: _enforce runs the ledger on a SUCCESS anyway. Otherwise
             # the reported-findings verdict stands until nothing is open and
             # something on the current code shows how they were resolved.
-            return decision
+            # Open threads are what a human approval would be overriding here;
+            # the policy, not this count, judges resolved ones.
+            return dataclasses.replace(
+                decision, findings_outstanding=None if missing else len(open_)
+            )
         return Decision(
             outcome=SUCCESS,
             title="AI review findings resolved",
@@ -566,11 +602,18 @@ def _with_accepted_findings(
                 "The escalation policy decides how they were resolved."
             ),
             accepted_by=_resolvers(current),
+            findings_outstanding=0,
         )
 
     if not sticky and not open_ and not current:
         # Nothing on the current code to judge: keep the reviewer's verdict.
-        return decision
+        # When threads were reported and deleted (missing), leave the count
+        # unset so a fallback comment does not claim 0 findings were left open.
+        return (
+            decision
+            if missing
+            else dataclasses.replace(decision, findings_outstanding=0)
+        )
     roles: dict[str, str | None] = {}
     not_accepted = [
         f
@@ -584,7 +627,10 @@ def _with_accepted_findings(
         # Every finding is resolved, and the one thing between this and a
         # green is a resolver's role GitHub did not return: a failed read,
         # retried, never a verdict that the findings stand.
-        return _failed("the role of a maintainer who resolved a finding is unreadable")
+        return dataclasses.replace(
+            _failed("the role of a maintainer who resolved a finding is unreadable"),
+            findings_outstanding=None if missing else len(open_) + len(not_accepted),
+        )
     if not open_ and not not_accepted:
         if missing:
             return _missing_decision(missing)
@@ -601,6 +647,7 @@ def _with_accepted_findings(
             ),
             findings_only=False,
             accepted_by=_resolvers(current),
+            findings_outstanding=0,
         )
 
     if not sticky and not not_accepted:
@@ -613,6 +660,7 @@ def _with_accepted_findings(
                 f"- {FIX_FINDINGS_STEP}\n- {_accept_step()}",
                 1,
             ),
+            findings_outstanding=None if missing else len(open_),
         )
     lines: list[str] = []
     if sticky:
@@ -638,6 +686,7 @@ def _with_accepted_findings(
         ),
         summary=summary,
         findings_on_head=True,
+        findings_outstanding=None if missing else len(open_) + len(not_accepted),
     )
 
 
@@ -777,8 +826,27 @@ def _with_open_findings(
     if len(open_) > 10:
         shown.append(f"- …and {len(open_) - 10} more")
     block = "\n".join([f"Unresolved findings ({len(open_)}):", *shown, ""])
+    outstanding = decision.findings_outstanding
+    if (
+        outstanding is None
+        and not decision.transient
+        and not decision.findings_only
+        and not threads.has_more_threads(data)
+        and decision.title
+        not in (
+            "AI review findings cannot be found",
+            "AI review history cannot be trusted",
+        )
+    ):
+        current_open = [
+            f for f in open_ if not f.is_outdated or _on_head(f, pull.head_sha)
+        ]
+        if current_open:
+            outstanding = len(current_open)
     return dataclasses.replace(
-        decision, summary=decision.summary.replace(marker, f"{block}\n{marker}", 1)
+        decision,
+        summary=decision.summary.replace(marker, f"{block}\n{marker}", 1),
+        findings_outstanding=outstanding,
     )
 
 
@@ -1218,7 +1286,12 @@ def evaluate(
         before_policy = decision
         try:
             decision = _enforce(
-                slug, pull, policy, reviewer_login, snapshot.get("threads")
+                slug,
+                pull,
+                policy,
+                reviewer_login,
+                snapshot.get("threads"),
+                override_open_findings=before_policy.via_human_fallback,
             )
         except github.GitHubRefusalError as exc:
             # A re-run hits the same refusal, and the generic human fallback
@@ -1241,6 +1314,7 @@ def evaluate(
                 title="Human approval in place of AI review (escalation policy also satisfied)",
                 summary=f"{before_policy.summary}\n\n{decision.summary}",
                 via_human_fallback=True,
+                findings_outstanding=before_policy.findings_outstanding,
             )
         elif before_policy.accepted_by and decision.outcome == SUCCESS:
             # The policy accepted the findings the green stood on: keep who
@@ -1778,6 +1852,8 @@ def _enforce(
     policy: GatePolicy,
     reviewer_login: str,
     raw: dict | None = None,
+    *,
+    override_open_findings: bool = False,
 ) -> Decision:
     """Gather the facts for the escalation policy and evaluate it.
 
@@ -1861,6 +1937,15 @@ def _enforce(
     logins = escalation.approving_logins(
         reviews, head_sha=pull.head_sha, pr_author=pr_author
     )
+    if logins:
+        changed = github.last_base_change(slug, pull.number)
+        if changed is not None:
+            logins = escalation.approving_logins(
+                reviews,
+                head_sha=pull.head_sha,
+                pr_author=pr_author,
+                not_before=changed,
+            )
     approvals = [
         escalation.Approval(
             login,
@@ -1877,6 +1962,9 @@ def _enforce(
         verdicts=verdicts,
         approvals=approvals,
         changed_paths=paths,
+        override_open_findings=(
+            override_open_findings or any(a.can_write for a in approvals)
+        ),
     )
 
 

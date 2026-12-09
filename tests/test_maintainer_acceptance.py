@@ -195,9 +195,38 @@ def test_accepted_findings_still_need_the_commit_to_be_this_pull_requests(mocker
 def test_a_human_approval_still_stands_in(mocker):
     from test_cli import _approval
 
-    _setup(mocker, NEUTRAL, _thread(resolved_by="dev", replies=["dev"]), author="dev")
+    post = _setup(
+        mocker, NEUTRAL, _thread(resolved_by="dev", replies=["dev"]), author="dev"
+    )
     mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
     assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "@reviewer" in body
+    assert "1 AI review finding was left open" in body
+    assert "overrides the AI review" in body
+    assert post.call_args.args[4] == "success"
+    assert post.call_args.args[5] == "Human approval in place of AI review"
+    assert "1 AI review finding was left open" in post.call_args.args[6]
+
+
+def test_a_human_approval_overrides_findings_a_later_clean_run_did_not_clear(mocker):
+    # The live shape: Bugbot's latest run is clean, an earlier run's finding
+    # was resolved by the author (not a maintainer) and by the reviewer bot.
+    from test_cli import _approval
+
+    _setup(
+        mocker,
+        NEUTRAL_THEN_CLEAN,
+        _thread(resolved_by="dev", replies=["dev"]),
+        _thread(resolved_by="cursor", path="src/a.go"),
+        author="dev",
+    )
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("Flipmonster")])
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "@Flipmonster" in body
+    assert "2 AI review findings were left open" in body
+    assert "overrides the AI review" in body
 
 
 # --- a later clean run on the same commit (re-run without a push) -------------

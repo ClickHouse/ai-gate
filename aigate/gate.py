@@ -79,6 +79,10 @@ class Decision:
     # when it stands on accepted findings rather than a clean review
     # (``cli._with_accepted_findings``), so a consumer can name them.
     accepted_by: tuple[str, ...] = ()
+    # Findings on the current code that were still open or not accepted when
+    # this verdict was reached. None when that was not counted. A human
+    # approval that overrides them names this count.
+    findings_outstanding: int | None = None
 
     def __post_init__(self) -> None:
         if self.retryable is None:
