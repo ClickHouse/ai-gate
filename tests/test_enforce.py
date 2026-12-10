@@ -782,6 +782,97 @@ def test_without_security_reviewers_an_outdated_owner_resolution_is_red(mocker):
     assert _posted(post) == ("completed", "failure")
 
 
+def test_too_many_shared_commits_withholds_without_a_retry(mocker):
+    # A shared-commit check that cannot finish used to be transient, so the
+    # approver retried it into the dead-letter queue.
+    post = _setup(mocker, policy=None, paths=["docs/guide.md"])
+    mocker.patch.object(
+        github,
+        "other_pulls_containing",
+        side_effect=github.GitHubRefusalError(
+            "more than 20 other pull requests contain deadbeef"
+        ),
+    )
+    assert cli.main(["gate"]) == 1
+    assert _posted(post) == ("completed", "failure")
+    summary = post.call_args.args[6]
+    assert "will not retry" in summary
+    assert "Re-run the gate" not in summary
+    pull = github.PullRef(1, HEAD, "main", OPENED)
+    decision = cli.evaluate("example-org/r", pull, "cursor[bot]")
+    assert decision.transient is False and decision.rerun_helps is False
+    assert "run the gate again" in decision.summary
+
+
+def test_a_shared_commit_read_failure_stays_transient(mocker):
+    # A 502 or a rate limit on the same check used to be a retry. It still is:
+    # only a refusal (the check cannot finish) is a withhold.
+    _setup(mocker, policy=None, paths=["docs/guide.md"])
+    mocker.patch.object(
+        github,
+        "other_pulls_containing",
+        side_effect=github.GitHubError("gh api search/issues failed: HTTP 502"),
+    )
+    pull = github.PullRef(1, HEAD, "main", OPENED)
+    decision = cli.evaluate("example-org/r", pull, "cursor[bot]")
+    assert decision.transient is True
+    assert decision.outcome == cli.FAILURE
+
+
+def test_a_write_approval_clears_a_shared_commit_withhold(mocker):
+    # The withhold is a red verdict. A qualifying approval of this head stands
+    # in for it, the same as for any other red gate, including on this run.
+    post = _setup(
+        mocker,
+        policy=None,
+        paths=["docs/guide.md"],
+        reviews=[_approval("carol")],
+    )
+    mocker.patch.object(
+        github,
+        "other_pulls_containing",
+        side_effect=github.GitHubRefusalError(
+            "more than 20 other pull requests contain deadbeef"
+        ),
+    )
+    assert cli.main(["gate"]) == 0
+    assert _posted(post) == ("completed", "success")
+    assert post.call_args.args[5] == "Human approval in place of AI review"
+    pull = github.PullRef(1, HEAD, "main", OPENED)
+    decision = cli.evaluate("example-org/r", pull, "cursor[bot]")
+    assert decision.outcome == cli.SUCCESS and decision.via_human_fallback
+
+
+def test_a_team_github_hides_with_404_is_a_verdict_not_a_retry(mocker):
+    # The members API 404s. team_members turns that into a refusal, and the
+    # gate withholds instead of asking the approver to retry.
+    real_team_members = github.team_members
+    post = _setup(
+        mocker,
+        policy=POLICY,
+        paths=["src/payments/charge.py"],
+        reviews=[_approval("reviewer")],
+    )
+    mocker.patch.object(
+        github,
+        "_gh_list",
+        side_effect=github.GitHubError(
+            "gh api orgs/example-org/teams/payments-owners/members "
+            "--paginate --slurp failed: gh: Not Found (HTTP 404)"
+        ),
+    )
+    mocker.patch.object(github, "team_members", real_team_members)
+    assert cli.main(["gate"]) == 1
+    assert _posted(post) == ("completed", "failure")
+    summary = post.call_args.args[6]
+    assert "payments-owners" in summary
+    assert "cannot see" in summary
+    assert "Re-run the gate" not in summary
+    pull = github.PullRef(1, HEAD, "main", OPENED)
+    decision = cli.evaluate("example-org/r", pull, "cursor[bot]")
+    assert decision.transient is False and decision.rerun_helps is False
+
+
 def test_a_team_the_token_cannot_read_is_a_verdict_not_a_retry(mocker):
     # Reading @example-org/payments-owners 403s (no read:org). Nothing a re-run
     # does changes that, so the gate says so and offers no re-run; a consumer

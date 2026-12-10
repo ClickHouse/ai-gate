@@ -494,9 +494,13 @@ def open_pull_refs_for_sha(slug: str, sha: str) -> list[PullRef]:
     return out
 
 
-# More candidates than this from the commit search fails closed rather than
-# reading every one.
+# Pull requests whose commit list contains the SHA, not raw search hits. A
+# hit may only mention the SHA in text, so it is verified before it counts
+# (nerve-private #730 mentioned one SHA from 22 pull requests, none of which
+# contained it). At most this many commit lists are read; an unfinished check
+# fails closed.
 _MAX_SHARED_HEAD_CANDIDATES = 20
+_MAX_SHARED_HEAD_LOOKUPS = 40
 # GitHub's pull request commits endpoint lists at most this many commits.
 _PULL_COMMITS_CAP = 250
 # How long a shared-commit answer is reused while the gate polls.
@@ -565,26 +569,52 @@ def other_pulls_containing(slug: str, sha: str, number: int) -> list[int]:
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list) or not isinstance(data, dict):
         raise GitHubError(f"searching for pull requests on {sha}: unexpected response")
-    if data.get("incomplete_results") or data.get("total_count", 0) > len(items):
-        raise GitHubError(f"searching for pull requests on {sha}: incomplete results")
+    # GitHub sets incomplete_results when the search timed out. A retry can
+    # return the full page, so this stays a transient error.
+    if data.get("incomplete_results"):
+        raise GitHubError(
+            f"searching for pull requests on {sha[:8]}: incomplete results"
+        )
+    # A complete search that does not fit in the one page we asked for will
+    # not shrink on a retry. Unseen hits may contain the commit, so this is
+    # a verdict, not another attempt that lands in the dead-letter queue.
+    total = data.get("total_count", 0)
+    if isinstance(total, int) and total > len(items):
+        raise GitHubRefusalError(
+            f"searching for pull requests on {sha[:8]}: {total} hits, "
+            f"more than one page of {len(items)}"
+        )
     hits = {int(i["number"]) for i in items if isinstance(i, dict) and "number" in i}
     if number not in hits:
         raise NotIndexedYetError(
             f"the commit search does not list #{number} for {sha[:8]} yet"
         )
     candidates = (hits | associated) - found - {number}
-    if len(candidates) > _MAX_SHARED_HEAD_CANDIDATES:
-        raise GitHubError(
-            f"{len(candidates)} pull requests mention {sha}; too many to check"
-        )
-    # A search hit may only mention the SHA in text; confirm it contains it.
-    for n in sorted(candidates):
+    # Confirm the commit is in the pull request before it counts. The cap is
+    # on pull requests that contain it, so a long list of text mentions is
+    # not a shared head.
+    confirmed = 0
+    for lookups, n in enumerate(sorted(candidates)):
+        if lookups >= _MAX_SHARED_HEAD_LOOKUPS:
+            # The list will not shrink on a retry, so this is a verdict.
+            raise GitHubRefusalError(
+                f"{len(candidates)} pull requests mention {sha[:8]}; "
+                f"checked {_MAX_SHARED_HEAD_LOOKUPS} without finishing"
+            )
         commits = _gh_list(f"repos/{slug}/pulls/{n}/commits?per_page=100")
         if len(commits) >= _PULL_COMMITS_CAP:
-            raise GitHubError(f"#{n} has too many commits to check for {sha[:8]}")
+            raise GitHubRefusalError(
+                f"#{n} has too many commits to check for {sha[:8]}"
+            )
         if any(isinstance(c, dict) and c.get("sha") == sha for c in commits):
             found.add(n)
             reasons.setdefault(n, CONTAINS)
+            confirmed += 1
+            if confirmed > _MAX_SHARED_HEAD_CANDIDATES:
+                raise GitHubRefusalError(
+                    f"more than {_MAX_SHARED_HEAD_CANDIDATES} other pull "
+                    f"requests contain {sha[:8]}"
+                )
     found.discard(number)
     result = sorted(found)
     _shared_commit_cache[key] = (time.monotonic(), result)
@@ -759,18 +789,20 @@ def team_members(org: str, team_slug: str) -> frozenset[str]:
 
     Needs a token that can read org membership. The default ``GITHUB_TOKEN``
     cannot, so the error propagates and the gate fails closed rather than
-    treating the team as empty. A 403 is a ``GitHubRefusalError``: the token
-    will not grow read:org on a retry, so a consumer must treat it as a
-    verdict, not a transient failure to retry (the approver once retried it
-    five times into its dead-letter queue).
+    treating the team as empty. A 403, and a 404 (GitHub hides a team the
+    token cannot see), are a ``GitHubRefusalError``: the token will not grow
+    read:org on a retry, so a consumer must treat it as a verdict, not a
+    transient failure to retry (the approver retried both into its
+    dead-letter queue).
     """
     try:
         members = _gh_list(f"orgs/{org}/teams/{team_slug}/members")
     except GitHubError as exc:
-        if _is_forbidden(exc):
+        if _team_unreadable(exc):
             raise GitHubRefusalError(
-                f"cannot read the members of @{org}/{team_slug}: the token cannot "
-                f"read organisation membership (needs read:org; {exc})"
+                f"cannot read the members of @{org}/{team_slug}: the approver "
+                f"token cannot see that team (needs read:org; GitHub answers "
+                f"404 when the token cannot see it and 403 when it refuses; {exc})"
             ) from exc
         raise
     return frozenset(
@@ -1283,6 +1315,23 @@ def _is_forbidden(exc: Exception) -> bool:
     if any(marker in lowered for marker in _THROTTLED):
         return False
     return any(marker in haystack for marker in _FORBIDDEN)
+
+
+def _team_unreadable(exc: Exception) -> bool:
+    """Whether reading a team's members will not change on a retry.
+
+    A 403 that is not a rate limit is a refusal. A 404 is the same: GitHub
+    hides a team the token cannot see. Only the stderr counts, so a ``404``
+    in the request path is not one.
+    """
+    if _is_forbidden(exc):
+        return True
+    message = str(exc)
+    _, _, stderr = message.partition(" failed: ")
+    haystack = stderr if stderr else message
+    if any(marker in haystack.lower() for marker in _THROTTLED):
+        return False
+    return "HTTP 404" in haystack or "Not Found" in haystack
 
 
 def pull_detail(slug: str, pr_number: int) -> dict | None:

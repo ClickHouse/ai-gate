@@ -31,15 +31,23 @@ def _no_cache():
     github._shared_commit_reasons.clear()
 
 
-def _wire(mocker, associated: list, hits: list, commits: dict):
+def _wire(
+    mocker,
+    associated: list,
+    hits: list,
+    commits: dict,
+    *,
+    total_count: int | None = None,
+    incomplete: bool = False,
+):
     def gh_json(args):
         if args[0].endswith("/pulls") and "commits/" in args[0]:
             return associated
         if args[0] == "search/issues":
             return {
                 "items": [{"number": n} for n in hits],
-                "total_count": len(hits),
-                "incomplete_results": False,
+                "total_count": len(hits) if total_count is None else total_count,
+                "incomplete_results": incomplete,
             }
         raise AssertionError(args)
 
@@ -73,6 +81,90 @@ def test_another_pr_with_the_same_head_is_counted(mocker):
     )
     assert other_pulls_containing(SLUG, SHA, 20804) == [30000]
     assert github.shared_commit_reasons(SLUG, SHA, 20804) == {30000: github.SAME_HEAD}
+
+
+def test_mentions_that_do_not_contain_the_commit_are_not_the_cap(mocker):
+    # nerve-private #730 and #757: 22 other pull requests mention the SHA in
+    # text. Only this pull request contains it. The cap counts containers,
+    # after their commit lists are read.
+    others = list(range(1, 23))
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA)],
+        hits=[20804, *others],
+        commits={n: ["a" * 40] for n in others},
+    )
+    assert other_pulls_containing(SLUG, SHA, 20804) == []
+    assert github._gh_list.call_count == 22
+
+
+def test_exactly_the_cap_of_pull_requests_that_contain_the_commit_is_reported(mocker):
+    others = list(range(1, 21))
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA)],
+        hits=[20804, *others],
+        commits={n: [SHA] for n in others},
+    )
+    assert other_pulls_containing(SLUG, SHA, 20804) == others
+
+
+def test_more_pull_requests_that_contain_the_commit_than_the_cap_raises(mocker):
+    others = list(range(1, 22))
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA)],
+        hits=[20804, *others],
+        commits={n: [SHA] for n in others},
+    )
+    with pytest.raises(github.GitHubRefusalError, match="more than 20"):
+        other_pulls_containing(SLUG, SHA, 20804)
+    assert github._gh_list.call_count == 21
+
+
+def test_a_complete_search_past_one_page_is_a_refusal(mocker):
+    # More hits than the one page of 100 do not shrink on a retry. Unseen
+    # hits may contain the commit, so this is a withhold, not a dead-letter retry.
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA)],
+        hits=[20804],
+        commits={},
+        total_count=101,
+    )
+    with pytest.raises(github.GitHubRefusalError, match="more than one page"):
+        other_pulls_containing(SLUG, SHA, 20804)
+    assert github._gh_list.call_count == 0
+
+
+def test_an_incomplete_search_stays_a_retry(mocker):
+    # incomplete_results means the search timed out. A retry can finish it,
+    # even when the partial total is already past one page.
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA)],
+        hits=[20804],
+        commits={},
+        total_count=500,
+        incomplete=True,
+    )
+    with pytest.raises(github.GitHubError, match="incomplete results") as info:
+        other_pulls_containing(SLUG, SHA, 20804)
+    assert not isinstance(info.value, github.GitHubRefusalError)
+
+
+def test_a_mention_list_past_the_lookup_budget_is_not_finished(mocker, monkeypatch):
+    monkeypatch.setattr(github, "_MAX_SHARED_HEAD_LOOKUPS", 3)
+    others = [1, 2, 3, 4]
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA)],
+        hits=[20804, *others],
+        commits={n: ["a" * 40] for n in others},
+    )
+    with pytest.raises(github.GitHubRefusalError, match="without finishing"):
+        other_pulls_containing(SLUG, SHA, 20804)
+    assert github._gh_list.call_count == 3
 
 
 def test_a_pr_that_once_had_the_commit_as_head_is_counted(mocker):

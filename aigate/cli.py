@@ -156,6 +156,23 @@ def _failed(msg: str, step: str | None = None, *, rerun_helps: bool = True) -> D
     )
 
 
+def _shared_head_undecided(exc: github.GitHubError) -> Decision:
+    """A shared-commit check that cannot be finished is a withhold, not a retry.
+
+    The worker retries a transient failure until it lands in the dead-letter
+    queue. Too many pull requests containing the commit, or a candidate list
+    the gate will not finish reading, returns the same answer each time. A
+    failed read stays a ``GitHubError`` and is retried; only a
+    ``GitHubRefusalError`` reaches here.
+    """
+    return _failed(
+        f"could not check that the AI review is for this pull request — {exc}",
+        "The approver will not retry this. Close the other pull requests that "
+        "contain this commit, then run the gate again.",
+        rerun_helps=False,
+    )
+
+
 # Base permissions whose approval can stand in for the AI review. GitHub folds
 # maintain and custom roles into a base role; read and triage cannot merge, so
 # they do not count.
@@ -1245,6 +1262,11 @@ def evaluate(
             decision = _tied_to_this_pull(
                 slug, pull, required, signals, opened_at, decision
             )
+        except github.GitHubRefusalError as exc:
+            # A retry returns the same answer. Fall through so a qualifying
+            # approval of this head can still stand in, as it does for any
+            # other red verdict. A failed read stays transient below.
+            decision = _shared_head_undecided(exc)
         except github.GitHubError as exc:
             return _failed(
                 f"could not check that the AI review is for this pull request — {exc}"
@@ -1268,6 +1290,8 @@ def evaluate(
         # ``_sole_pull`` reads is the gate's own, not part of ``reads``).
         try:
             decision = _sole_pull(slug, pull, decision)
+        except github.GitHubRefusalError as exc:
+            decision = _shared_head_undecided(exc)
         except github.GitHubError as exc:
             return _failed(
                 f"could not check that the AI review is for this pull request — {exc}"
@@ -1298,7 +1322,8 @@ def evaluate(
             # must not override the policy's named reviewers.
             return _failed(
                 f"the escalation policy cannot be judged automatically — {exc}",
-                "No approval or re-run clears this on its own. Ask a repository "
+                "No approval or re-run clears this on its own. When the message "
+                "names a team, the approver token cannot see it. Ask a repository "
                 "administrator to review the pull request and the repository's "
                 "escalation policy.",
                 rerun_helps=False,

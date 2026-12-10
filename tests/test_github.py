@@ -175,6 +175,22 @@ def test_changed_paths_cache_never_hides_a_refusal_or_failure(mocker):
     assert gh.call_count == 2
 
 
+def test_team_members_404_is_a_refusal_not_a_transient_failure(mocker):
+    # macos-signing #9: GitHub answers 404 when the token cannot see the team.
+    # That does not change on a retry, same as a 403.
+    mocker.patch.object(
+        github,
+        "_gh_list",
+        side_effect=_realistic_error(
+            "orgs/ClickHouse/teams/product-security/members --paginate --slurp",
+            "gh: Not Found (HTTP 404)",
+        ),
+    )
+    with pytest.raises(github.GitHubRefusalError, match="product-security") as info:
+        github.team_members("ClickHouse", "product-security")
+    assert "cannot see" in str(info.value)
+
+
 def test_team_members_403_is_a_refusal_not_a_transient_failure(mocker):
     mocker.patch.object(
         github,
