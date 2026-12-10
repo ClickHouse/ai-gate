@@ -1546,11 +1546,23 @@ def _pull_identity(slug: str, pull: github.PullRef) -> dict | None:
     if not isinstance(live, dict):
         return None
     base = live.get("base") or {}
+    head_sha = (live.get("head") or {}).get("sha")
+    diff_base_ref = base.get("ref") or None
+    merge_base = None
+    if diff_base_ref and isinstance(head_sha, str) and head_sha:
+        try:
+            merge_base = github.merge_base_sha(slug, diff_base_ref, head_sha)
+        except github.GitHubError:
+            merge_base = None
     return {
         "state": live.get("state"),
         "base": github.landing_branch(live),
+        # Keep merge-base SHA separate from pull.base.sha so a compare failure
+        # never mixes the two and triggers false base_sha drift.
+        "merge_base_sha": merge_base,
+        "diff_base_sha": base.get("sha") or None,
         "retargeted_at": retargeted,
-        "head": (live.get("head") or {}).get("sha"),
+        "head": head_sha,
         "default_branch": (base.get("repo") or {}).get("default_branch"),
     }
 
@@ -1559,7 +1571,8 @@ def _still_the_same(slug: str, pull: github.PullRef, before: dict | None) -> str
     """``None`` when the pull request is still the one the verdict was reached for.
 
     Otherwise what changed. Compared right before posting: open, the same
-    base as the event and as at the start, no retarget in between (the
+    base as the event and as at the start, the same base commit SHA (catches a
+    parent-branch force-push on a native stack), no retarget in between (the
     timeline's last base change, so away-and-back counts), the same head,
     and with ``AIGATE_DEFAULT_BRANCH_ONLY`` a base that is the default branch.
     Unreadable now or at the start: changed.
@@ -1571,6 +1584,21 @@ def _still_the_same(slug: str, pull: github.PullRef, before: dict | None) -> str
         return f"state {now['state']}"
     if now["base"] != pull.base_ref or now["base"] != before["base"]:
         return f"base {before['base']} -> {now['base']}"
+    if (
+        before.get("merge_base_sha") is not None
+        or now.get("merge_base_sha") is not None
+    ):
+        if now.get("merge_base_sha") is None or before.get("merge_base_sha") is None:
+            return "unreadable"
+        if now["merge_base_sha"] != before["merge_base_sha"]:
+            return "base_sha moved"
+    else:
+        if before.get("diff_base_sha") and now.get("diff_base_sha") != before.get(
+            "diff_base_sha"
+        ):
+            return "base_sha moved"
+        if pull.diff_base_sha and now.get("diff_base_sha") != pull.diff_base_sha:
+            return "base_sha moved"
     if now["retargeted_at"] != before["retargeted_at"]:
         return "retargeted"
     if now["head"] != pull.head_sha or now["head"] != before["head"]:
@@ -1680,8 +1708,19 @@ def cmd_gate(args: argparse.Namespace) -> int:
         # Shown at the top of the job page, where clicking the red check
         # lands: the reason and the first thing to do, not buried in the log.
         print(_error_annotation(decision))
+    diff_base_sha = (
+        (before.get("merge_base_sha") or before.get("diff_base_sha"))
+        if isinstance(before, dict)
+        else None
+    ) or pull.diff_base_sha
+    external_id = github.gate_external_id(pull.number, diff_base_sha, pull.head_sha)
     check_run_id, reused = _publish_gate_check(
-        slug, pull.head_sha, decision.outcome, decision.title, decision.summary
+        slug,
+        pull.head_sha,
+        decision.outcome,
+        decision.title,
+        decision.summary,
+        external_id=external_id,
     )
     if _env_flag("AIGATE_POST_COMMENT", default=True):
         _post_gate_comment(
@@ -1694,7 +1733,12 @@ def cmd_gate(args: argparse.Namespace) -> int:
             decision.via_human_fallback,
         )
     _result_line(
-        pull, decision, check_run_id=check_run_id, pushed_past=False, reused=reused
+        pull,
+        decision,
+        check_run_id=check_run_id,
+        pushed_past=False,
+        reused=reused,
+        external_id=external_id,
     )
     return 0 if decision.ok else 1
 
@@ -1723,29 +1767,28 @@ def _result_line(
     pushed_past: bool,
     reused: bool = False,
     stale: str | None = None,
+    external_id: str | None = None,
 ) -> None:
     if not _env_flag("AIGATE_RESULT_JSON", default=False):
         return
-    print(
-        json.dumps(
-            {
-                "event": RESULT_EVENT,
-                "pr": pull.number,
-                "head_sha": pull.head_sha,
-                "outcome": decision.outcome,
-                "posted": check_run_id is not None,
-                "check_run_id": check_run_id,
-                "reused": reused,
-                "stale": stale,
-                "pushed_past": pushed_past,
-                "transient": decision.transient,
-                "not_indexed": decision.not_indexed,
-                "title": decision.title,
-                "summary": decision.summary,
-            },
-            sort_keys=True,
-        )
-    )
+    record: dict[str, object] = {
+        "event": RESULT_EVENT,
+        "pr": pull.number,
+        "head_sha": pull.head_sha,
+        "outcome": decision.outcome,
+        "posted": check_run_id is not None,
+        "check_run_id": check_run_id,
+        "reused": reused,
+        "stale": stale,
+        "pushed_past": pushed_past,
+        "transient": decision.transient,
+        "not_indexed": decision.not_indexed,
+        "title": decision.title,
+        "summary": decision.summary,
+    }
+    if external_id is not None:
+        record["external_id"] = external_id
+    print(json.dumps(record, sort_keys=True))
     print(
         json.dumps(
             {"event": CALL_TIMING_EVENT, "pr": pull.number, **github.call_timing()},
@@ -2038,16 +2081,22 @@ def _enforce(
 
 
 def _unchanged_run(
-    head_sha: str, outcome: Outcome, title: str, summary: str
+    head_sha: str,
+    outcome: Outcome,
+    title: str,
+    summary: str,
+    *,
+    external_id: str | None = None,
 ) -> int | None:
     """The id of a check run that already shows exactly this verdict, if any.
 
     ``AIGATE_UNCHANGED_CHECK_RUN`` is a JSON object a caller may pass: the
     newest ``ai-review-gate`` run it knows of on this head, as ``id``,
-    ``head_sha``, ``status``, ``conclusion``, ``title`` and ``summary``. When
-    this evaluation would post the same verdict (same head, state, title and
-    summary), posting again only adds a run, and a head keeps a bounded number
-    of them; that run is reported instead. Anything malformed means "post".
+    ``head_sha``, ``status``, ``conclusion``, ``title``, ``summary`` and
+    (optionally) ``external_id``. When this evaluation would post the same
+    verdict (same head, state, title, summary and ``external_id`` when set),
+    posting again only adds a run, and a head keeps a bounded number of them;
+    that run is reported instead. Anything malformed means "post".
     """
     raw = os.environ.get("AIGATE_UNCHANGED_CHECK_RUN", "").strip()
     if not raw:
@@ -2068,16 +2117,25 @@ def _unchanged_run(
         and known.get("conclusion") == conclusion
         and known.get("title") == title
         and known.get("summary") == summary[:60000]
+        and (external_id is None or known.get("external_id") == external_id)
     )
     return run_id if same else None
 
 
 def _publish_gate_check(
-    slug: str, head_sha: str, outcome: Outcome, title: str, summary: str
+    slug: str,
+    head_sha: str,
+    outcome: Outcome,
+    title: str,
+    summary: str,
+    *,
+    external_id: str | None = None,
 ) -> tuple[int | None, bool]:
     """Post the verdict, or reuse an identical run; ``(run id, reused)``."""
     if os.environ.get("AIGATE_POST_CHECK_RUN", "").strip().lower() != "false":
-        unchanged = _unchanged_run(head_sha, outcome, title, summary)
+        unchanged = _unchanged_run(
+            head_sha, outcome, title, summary, external_id=external_id
+        )
         if unchanged is not None:
             print(
                 f"ai-gate: the {CHECK_RUN_NAME} check-run {unchanged} already shows "
@@ -2085,11 +2143,22 @@ def _publish_gate_check(
                 file=sys.stderr,
             )
             return unchanged, True
-    return _post_gate_check(slug, head_sha, outcome, title, summary), False
+    return (
+        _post_gate_check(
+            slug, head_sha, outcome, title, summary, external_id=external_id
+        ),
+        False,
+    )
 
 
 def _post_gate_check(
-    slug: str, head_sha: str, outcome: Outcome, title: str, summary: str
+    slug: str,
+    head_sha: str,
+    outcome: Outcome,
+    title: str,
+    summary: str,
+    *,
+    external_id: str | None = None,
 ) -> int | None:
     """Post the gate's verdict as a check-run on the head commit (best effort).
 
@@ -2104,8 +2173,9 @@ def _post_gate_check(
         return None
     status, conclusion = _CHECK_STATE[outcome]
     try:
+        kw = {"external_id": external_id} if external_id else {}
         run_id = github.post_check_run(
-            slug, head_sha, CHECK_RUN_NAME, status, conclusion, title, summary
+            slug, head_sha, CHECK_RUN_NAME, status, conclusion, title, summary, **kw
         )
     except github.GitHubError as exc:
         print(

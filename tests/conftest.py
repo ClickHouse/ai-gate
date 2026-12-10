@@ -15,6 +15,7 @@ def _review_is_this_pull_requests(request, mocker):
         return
     mocker.patch.object(github, "last_base_change", return_value=None)
     mocker.patch.object(github, "other_pulls_containing", return_value=[])
+    mocker.patch.object(github, "merge_base_sha", return_value=None)
 
 
 @pytest.fixture(autouse=True)

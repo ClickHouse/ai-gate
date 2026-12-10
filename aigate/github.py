@@ -50,6 +50,59 @@ class PullRef:
     # The head branch name, if the source carried it (used to recognise stack
     # children whose base ends at this branch without spending commit lookups).
     head_ref: str | None = None
+    # The pull request's own base commit SHA (``pull.base.sha``) or live
+    # merge-base SHA with its diff base, used to bind App-posted gate checks to
+    # the exact (pr, merge_base_sha, head_sha) diff.
+    diff_base_sha: str | None = None
+    # The pull request's own base branch name (``pull.base.ref``), distinct
+    # from ``landing_branch`` on a native stack.
+    diff_base_ref: str | None = None
+
+
+_SHA40 = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def merge_base_sha(slug: str, base_ref: str, head_sha: str) -> str | None:
+    """Return the live merge-base commit OID of ``base_ref`` and ``head_sha``.
+
+    Uses ``GET /repos/{slug}/compare/{base_ref}...{head_sha}``. Unlike
+    ``pull.base.sha``, which can be a stale snapshot on GitHub's PR object, the
+    merge-base stays invariant when unrelated commits advance ``main`` and
+    changes immediately when a base branch is force-pushed or retargeted in a
+    way that alters the PR's three-dot diff. Returns ``None`` on 404.
+    """
+    if not base_ref or not head_sha:
+        return None
+    ref = urllib.parse.quote(base_ref, safe="")
+    head = urllib.parse.quote(head_sha, safe="")
+    try:
+        data = gh_json([f"repos/{slug}/compare/{ref}...{head}"])
+    except GitHubError as exc:
+        if _is_missing(exc):
+            return None
+        raise
+    mb = (data.get("merge_base_commit") if isinstance(data, dict) else None) or {}
+    sha = mb.get("sha") if isinstance(mb, dict) else None
+    return sha.lower() if isinstance(sha, str) and _SHA40.match(sha) else None
+
+
+def gate_external_id(
+    pr_number: int, diff_base_sha: str | None, head_sha: str
+) -> str | None:
+    """Stable check-run ``external_id`` binding a verdict to ``(pr, base_sha, head_sha)``.
+
+    Uses 16-hex SHA prefixes so the string stays well below GitHub's 100-char
+    ``external_id`` limit even for multi-million PR numbers. Returns ``None``
+    when either SHA is missing or not a 40-hex commit OID.
+    """
+    if (
+        not isinstance(diff_base_sha, str)
+        or not _SHA40.match(diff_base_sha)
+        or not isinstance(head_sha, str)
+        or not _SHA40.match(head_sha)
+    ):
+        return None
+    return f"v1:pr={pr_number}:b={diff_base_sha[:16].lower()}:h={head_sha[:16].lower()}"
 
 
 # Every gh call gets a timeout, so a hung gh fails this run instead of hanging
@@ -441,6 +494,8 @@ def resolve_pull(event: dict, slug: str) -> PullRef:
             _landing_ref(pr, f"{slug}#{pr['number']}"),
             pr.get("created_at"),
             (pr.get("head") or {}).get("ref") or None,
+            (pr.get("base") or {}).get("sha") or None,
+            (pr.get("base") or {}).get("ref") or None,
         )
 
     check_run = event.get("check_run")
@@ -456,7 +511,13 @@ def resolve_pull(event: dict, slug: str) -> PullRef:
                 p["number"],
                 p["head"]["sha"],
                 live.base_ref,
-                head_ref=(p.get("head") or {}).get("ref") or live.head_ref,
+                head_ref=live.head_ref or (p.get("head") or {}).get("ref") or None,
+                diff_base_sha=live.diff_base_sha
+                or (p.get("base") or {}).get("sha")
+                or None,
+                diff_base_ref=live.diff_base_ref
+                or (p.get("base") or {}).get("ref")
+                or None,
             )
         head_sha = check_run.get("head_sha")
         if head_sha:
@@ -480,6 +541,8 @@ def _pull_for_sha(slug: str, sha: str) -> PullRef:
         _landing_ref(p, f"{slug}#{p['number']}"),
         p.get("created_at"),
         (p.get("head") or {}).get("ref") or None,
+        (p.get("base") or {}).get("sha") or None,
+        (p.get("base") or {}).get("ref") or None,
     )
 
 
@@ -507,6 +570,8 @@ def open_pull_refs_for_sha(slug: str, sha: str) -> list[PullRef]:
                         base,
                         p.get("created_at"),
                         (p.get("head") or {}).get("ref") or None,
+                        (p.get("base") or {}).get("sha") or None,
+                        (p.get("base") or {}).get("ref") or None,
                     )
                 )
     return out
@@ -770,6 +835,8 @@ def pull_ref(slug: str, pr_number: int) -> PullRef:
         _landing_ref(data, f"{slug}#{pr_number}"),
         data.get("created_at"),
         (data.get("head") or {}).get("ref") or None,
+        (data.get("base") or {}).get("sha") or None,
+        (data.get("base") or {}).get("ref") or None,
     )
 
 
@@ -1257,6 +1324,8 @@ def post_check_run(
     conclusion: str | None,
     title: str,
     summary: str,
+    *,
+    external_id: str | None = None,
 ) -> int | None:
     """Post the gate's verdict as a check run on ``head_sha``; return its id.
 
@@ -1283,6 +1352,8 @@ def post_check_run(
         "-f",
         f"output[summary]={summary[:60000]}",
     ]
+    if external_id:
+        args += ["-f", f"external_id={external_id}"]
     if conclusion is not None:
         args += ["-f", f"conclusion={conclusion}"]
     proc = _run(["gh", "api", *args], capture_output=True, text=True)

@@ -2207,3 +2207,133 @@ def test_the_comment_names_its_attempt_and_commit(monkeypatch):
     )
     monkeypatch.delenv("GITHUB_RUN_ATTEMPT")
     assert cli._evaluated_stamp("e5c1591c") == ""
+
+
+def test_gate_external_id_binds_pr_base_and_head():
+    base = "a" * 40
+    head = "b" * 40
+    ext = github.gate_external_id(7, base, head)
+    assert ext == f"v1:pr=7:b={'a' * 16}:h={'b' * 16}"
+    big = github.gate_external_id(9_999_999, base, head)
+    assert big is not None and len(big) <= 100
+    assert github.gate_external_id(7, None, head) is None
+    assert github.gate_external_id(7, "short", head) is None
+
+
+def test_unchanged_run_refuses_reuse_when_external_id_differs(monkeypatch):
+    head = "b" * 40
+    ext1 = f"v1:pr=7:base={'a' * 40}:head={head}"
+    ext2 = f"v1:pr=7:base={'c' * 40}:head={head}"
+    monkeypatch.setenv(
+        "AIGATE_UNCHANGED_CHECK_RUN",
+        json.dumps(
+            {
+                "id": 99,
+                "head_sha": head,
+                "status": "completed",
+                "conclusion": "success",
+                "title": "AI review passed",
+                "summary": "Clean review from: Cursor Bugbot.",
+                "external_id": ext1,
+            }
+        ),
+    )
+    assert (
+        cli._unchanged_run(
+            head,
+            "success",
+            "AI review passed",
+            "Clean review from: Cursor Bugbot.",
+            external_id=ext1,
+        )
+        == 99
+    )
+    assert (
+        cli._unchanged_run(
+            head,
+            "success",
+            "AI review passed",
+            "Clean review from: Cursor Bugbot.",
+            external_id=ext2,
+        )
+        is None
+    )
+
+
+def test_still_the_same_catches_base_sha_drift(mocker):
+    head = "b" * 40
+    pull = github.PullRef(3, head, "main", diff_base_sha="a" * 40)
+    states = [
+        {
+            "state": "open",
+            "head": {"sha": head},
+            "base": {
+                "ref": "feature-1",
+                "sha": "a" * 40,
+                "repo": {"default_branch": "main"},
+            },
+            "stack": {"base": {"ref": "main"}},
+        },
+        {
+            "state": "open",
+            "head": {"sha": head},
+            "base": {
+                "ref": "feature-1",
+                "sha": "d" * 40,
+                "repo": {"default_branch": "main"},
+            },
+            "stack": {"base": {"ref": "main"}},
+        },
+    ]
+    mocker.patch.object(
+        github, "pull_detail", side_effect=lambda slug, n: states.pop(0)
+    )
+    mocker.patch.object(github, "last_base_change", return_value=None)
+    before = cli._pull_identity("o/r", pull)
+    assert cli._still_the_same("o/r", pull, before) == "base_sha moved"
+
+
+def test_still_the_same_catches_stale_event_diff_base_sha(mocker):
+    head = "b" * 40
+    # Event carried an older base SHA than live GitHub.
+    pull = github.PullRef(3, head, "main", diff_base_sha="a" * 40)
+    live = {
+        "state": "open",
+        "head": {"sha": head},
+        "base": {
+            "ref": "main",
+            "sha": "e" * 40,
+            "repo": {"default_branch": "main"},
+        },
+    }
+    mocker.patch.object(github, "pull_detail", return_value=live)
+    mocker.patch.object(github, "last_base_change", return_value=None)
+    before = cli._pull_identity("o/r", pull)
+    assert cli._still_the_same("o/r", pull, before) == "base_sha moved"
+
+
+def test_pull_identity_prefers_live_merge_base_over_stale_base_sha(mocker):
+    head = "b" * 40
+    stale_base = "a" * 40
+    real_mb = "f" * 40
+    pull = github.PullRef(
+        3, head, "main", diff_base_sha=real_mb, diff_base_ref="feat/a"
+    )
+    live = {
+        "state": "open",
+        "head": {"sha": head},
+        "base": {
+            "ref": "feat/a",
+            "sha": stale_base,
+            "repo": {"default_branch": "main"},
+        },
+        "stack": {"base": {"ref": "main"}},
+    }
+    mocker.patch.object(github, "pull_detail", return_value=live)
+    mocker.patch.object(github, "last_base_change", return_value=None)
+    mocker.patch.object(github, "merge_base_sha", return_value=real_mb)
+    ident = cli._pull_identity("o/r", pull)
+    assert ident is not None and ident["merge_base_sha"] == real_mb
+    assert ident["diff_base_sha"] == stale_base
+    # Unchanged merge-base passes _still_the_same even when pull.base.sha differs.
+    assert cli._still_the_same("o/r", pull, ident) is None
