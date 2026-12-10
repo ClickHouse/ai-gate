@@ -1891,3 +1891,200 @@ def carry_reads(slug: str):
         pull_reviews=lambda number: bugbot_pull_reviews(slug, number),
         last_base_change=lambda number: last_base_change(slug, number),
     )
+
+
+_BASE_CHANGE_DETAIL_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(last: 100, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, AUTOMATIC_BASE_CHANGE_FAILED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
+        pageInfo { hasPreviousPage }
+        nodes {
+          __typename
+          ... on BaseRefChangedEvent { createdAt previousRefName currentRefName }
+          ... on AutomaticBaseChangeSucceededEvent { createdAt oldBase newBase }
+          ... on AutomaticBaseChangeFailedEvent { createdAt }
+          ... on BaseRefForcePushedEvent { createdAt }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def last_base_change_detail(slug: str, number: int):
+    """Latest base-change event with ``(created_at, old_base_ref, new_base_ref, previous_change_at)``.
+
+    Fails closed (returns ``None``) if the timeline is truncated past 100 base
+    events, if the latest base event is a base force-push or failed automatic
+    change (not a retarget), or if two base events share the latest timestamp.
+    """
+    from .carry import BaseChangeDetail
+
+    owner, name = slug.split("/", 1)
+    data = gh_json(
+        [
+            "graphql",
+            "-f",
+            f"query={_BASE_CHANGE_DETAIL_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+        ]
+    )
+    pr = _pull_of(data)
+    timeline = (pr or {}).get("timelineItems") or {}
+    if (timeline.get("pageInfo") or {}).get("hasPreviousPage"):
+        return None
+    nodes = timeline.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    events: list[tuple[str, str | None, str | None]] = []
+    for n in nodes:
+        if not isinstance(n, dict):
+            return None
+        at = n.get("createdAt")
+        if not isinstance(at, str) or not at:
+            return None
+        kind = n.get("__typename")
+        if kind == "BaseRefChangedEvent":
+            old_b, new_b = n.get("previousRefName"), n.get("currentRefName")
+            if not (isinstance(old_b, str) and isinstance(new_b, str)):
+                return None
+            events.append((at, old_b, new_b))
+        elif kind == "AutomaticBaseChangeSucceededEvent":
+            old_b, new_b = n.get("oldBase"), n.get("newBase")
+            if not (isinstance(old_b, str) and isinstance(new_b, str)):
+                return None
+            events.append((at, old_b, new_b))
+        elif kind in ("AutomaticBaseChangeFailedEvent", "BaseRefForcePushedEvent"):
+            events.append((at, None, None))
+        else:
+            return None
+    if not events:
+        return None
+    events.sort(key=lambda e: e[0])
+    latest_at, old_ref, new_ref = events[-1]
+    if old_ref is None or new_ref is None:
+        return None
+    earlier = [at for at, _, _ in events[:-1]]
+    if any(at == latest_at for at in earlier):
+        return None
+    previous_at = earlier[-1] if earlier else None
+    return BaseChangeDetail(latest_at, old_ref, new_ref, previous_at)
+
+
+def merged_parent_pulls(slug: str, old_base_ref: str) -> list:
+    """Closed, merged PRs in ``slug`` whose head branch was ``old_base_ref``.
+
+    Reads a single bounded page (``per_page=100``, sorted by ``updated`` desc)
+    so reused branch names cannot burn the gate timeout, and raises
+    ``GitHubError`` if the page is full (potentially truncated) or malformed so
+    ambiguity is never hidden.
+    """
+    from .carry import MergedParent
+
+    owner = slug.partition("/")[0]
+    head = urllib.parse.quote(f"{owner}:{old_base_ref}", safe="")
+    page_size = 100
+    data = gh_json(
+        [
+            f"repos/{slug}/pulls?state=closed&head={head}"
+            f"&sort=updated&direction=desc&per_page={page_size}"
+        ]
+    )
+    if not isinstance(data, list):
+        raise GitHubError("merged parent pulls: unexpected response")
+    if len(data) >= page_size:
+        raise GitHubError(
+            f"merged parent pulls: capped at {page_size} closed PRs for {old_base_ref}"
+        )
+    out: list[MergedParent] = []
+    for p in data:
+        if not isinstance(p, dict):
+            raise GitHubError("merged parent pulls: unexpected entry")
+        merged_at = p.get("merged_at")
+        if not merged_at:
+            continue
+        head_sha = (p.get("head") or {}).get("sha")
+        landed = landing_branch(p)
+        num = p.get("number")
+        if not (
+            isinstance(num, int)
+            and isinstance(head_sha, str)
+            and head_sha
+            and landed
+            and isinstance(merged_at, str)
+        ):
+            raise GitHubError("merged parent pulls: incomplete merged PR entry")
+        out.append(MergedParent(num, head_sha, landed, merged_at))
+    return out
+
+
+def compare_files(
+    slug: str, base_sha: str, head_sha: str
+) -> tuple[str, list[dict]] | None:
+    """``(status, files)`` from ``compare/{base}...{head}``, or None on 404."""
+    path = f"repos/{slug}/compare/{base_sha}...{head_sha}"
+    try:
+        data = gh_json([path])
+    except GitHubError as exc:
+        if _is_missing(exc):
+            return None
+        raise
+    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+        raise GitHubError(f"{path}: unexpected response")
+    files = data.get("files")
+    if not isinstance(files, list):
+        return None
+    return data["status"], [f for f in files if isinstance(f, dict)]
+
+
+def retarget_reads(slug: str):
+    """``carry.RetargetReads`` backed by these ``gh`` reads."""
+    from .carry import RetargetReads
+
+    return RetargetReads(
+        carry=carry_reads(slug),
+        last_base_change_detail=lambda n: last_base_change_detail(slug, n),
+        merged_parent_pulls=lambda old_ref: merged_parent_pulls(slug, old_ref),
+        compare=lambda base_sha, head_sha: compare_files(slug, base_sha, head_sha),
+    )
+
+
+def bugbot_clean_review_on_head(
+    slug: str, number: int, head_sha: str, not_before: str
+) -> bool:
+    """True if ``cursor[bot]`` posted a clean marked PR review on ``head_sha``
+    strictly after ``not_before``, and no marked ``cursor[bot]`` review on
+    ``head_sha`` reported findings or an unknown result."""
+    from .reviewers import REVIEWERS
+
+    reviewer = REVIEWERS["bugbot"]
+    reviews = pull_reviews(slug, number)
+    target = head_sha.lower()
+    matched_clean = False
+    for review in reviews:
+        user = review.get("user") or {}
+        body = review.get("body")
+        if user.get("login") != reviewer.thread_login or not isinstance(body, str):
+            continue
+        if BUGBOT_REVIEW_MARK not in body:
+            continue
+        if str(review.get("commit_id") or "").lower() != target:
+            continue
+        is_clean_review = (
+            BUGBOT_CLEAN_REVIEW in body or bool(BUGBOT_CLEAN_LOCAL_REVIEW.search(body))
+        ) and "BUGBOT_REVIEW_STALE" not in body
+        if not is_clean_review:
+            # Any marked non-clean/findings review on this head vetoes clean
+            # PR-bound attribution (sticky-findings invariant).
+            return False
+        at = review.get("submitted_at")
+        if isinstance(at, str) and at > not_before:
+            matched_clean = True
+    return matched_clean

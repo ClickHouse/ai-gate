@@ -923,6 +923,98 @@ def _latest_review_started_at(required: list[str], signals: list[Signal]) -> str
     return max(starts) if starts else None
 
 
+def _log_shared_commit_refusal(
+    slug: str, pull: github.PullRef, exc: github.GitHubError
+) -> None:
+    print(
+        json.dumps(
+            {
+                "event": "shared-commit-refusal",
+                "repo": slug,
+                "pr": pull.number,
+                "head": pull.head_sha[:12],
+                "reason": str(exc)[:300],
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+
+
+def _shadow_retarget_carry(
+    slug: str,
+    pull: github.PullRef,
+    required: list[str],
+    signals: list[Signal],
+    opened_at: str,
+) -> None:
+    """Log what diff-invariant retarget carry WOULD decide (shadow only)."""
+    if not _env_flag("AIGATE_RETARGET_CARRY_SHADOW", default=False):
+        return
+    try:
+        res = carry.retarget_carried_review(
+            github.retarget_reads(slug),
+            number=pull.number,
+            head=pull.head_sha,
+            opened_at=opened_at,
+            required=required,
+            signals=signals,
+            current_base_ref=pull.base_ref,
+            current_base_sha=pull.diff_base_sha,
+        )
+    except Exception as exc:  # shadow never alters or fails the gate
+        res = carry.RetargetCarryResult(None, False, f"error:{type(exc).__name__}")
+    print(
+        json.dumps(
+            {
+                "event": "retarget-carry-shadow",
+                "repo": slug,
+                "pr": pull.number,
+                "head": pull.head_sha[:12],
+                "would_carry": res.would_carry,
+                "reason": res.reason,
+                "old_base_ref": res.old_base_ref,
+                "parent_pr": res.parent_pr,
+                "from_head": res.from_head[:12] if res.from_head else None,
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+
+
+def _shadow_pr_review_attribution(
+    slug: str, pull: github.PullRef, required: list[str], cutoff: str
+) -> None:
+    """Log whether PR-bound ``cursor[bot]`` review attribution WOULD hit (shadow only)."""
+    if not _env_flag("AIGATE_PR_REVIEW_ATTRIBUTION_SHADOW", default=False):
+        return
+    if required != ["bugbot"]:
+        return
+    try:
+        hit = github.bugbot_clean_review_on_head(
+            slug, pull.number, pull.head_sha, cutoff
+        )
+        reason = "matched-clean-pr-review" if hit else "no-clean-pr-review"
+    except Exception as exc:  # shadow never alters or fails the gate
+        hit = False
+        reason = f"error:{type(exc).__name__}"
+    print(
+        json.dumps(
+            {
+                "event": "pr-review-attribution-shadow",
+                "repo": slug,
+                "pr": pull.number,
+                "head": pull.head_sha[:12],
+                "would_attribute": hit,
+                "reason": reason,
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+
+
 def _tied_to_this_pull(
     slug: str,
     pull: github.PullRef,
@@ -943,7 +1035,9 @@ def _tied_to_this_pull(
     if changed is not None and changed > opened_at:
         decision = decide(required, current, earlier=earlier)
         if decision.outcome != SUCCESS:
+            _shadow_retarget_carry(slug, pull, required, signals, opened_at)
             return decision
+    _shadow_pr_review_attribution(slug, pull, required, cutoff)
     return _sole_pull(
         slug,
         pull,
@@ -1285,6 +1379,10 @@ def evaluate(
         signals = [*signals, carried.signal]
         current = [*current, carried.signal]
     decision = decide(required, current, earlier=earlier)
+    if carried is None and decision.outcome == PENDING and carry.skipped_only(current):
+        # Shadow: measure when a post-retarget skip would carry via
+        # diff-invariant patch equivalence across a parent merge.
+        _shadow_retarget_carry(slug, pull, required, signals, opened_at)
     if carried is not None and decision.outcome == SUCCESS:
         decision = dataclasses.replace(
             decision,
@@ -1310,6 +1408,7 @@ def evaluate(
             # A retry returns the same answer. Fall through so a qualifying
             # approval of this head can still stand in, as it does for any
             # other red verdict. A failed read stays transient below.
+            _log_shared_commit_refusal(slug, pull, exc)
             decision = _shared_head_undecided(exc)
         except github.GitHubError as exc:
             return _failed(
@@ -1335,6 +1434,7 @@ def evaluate(
         try:
             decision = _sole_pull(slug, pull, decision)
         except github.GitHubRefusalError as exc:
+            _log_shared_commit_refusal(slug, pull, exc)
             decision = _shared_head_undecided(exc)
         except github.GitHubError as exc:
             return _failed(

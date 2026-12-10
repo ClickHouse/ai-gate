@@ -51,9 +51,11 @@ rule.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 
 from .gate import SUCCESS, Signal, is_clean, is_no_review, is_reviewer_run, is_skipped
 from .reviewers import REVIEWERS
@@ -70,6 +72,12 @@ MAX_CANDIDATES = 100
 READ_BUDGET_SECONDS = 15.0
 # The reviewer whose skips this answers (the skip is Bugbot's wording).
 CARRIED_REVIEWER = "bugbot"
+# GitHub's compare endpoint lists at most this many files; fail closed at cap.
+COMPARE_MAX_FILES = 300
+# Maximum age between a parent PR merging into the target base and the child
+# PR retargeting to that base, guarding against reused branch names.
+RETARGET_PARENT_MAX_AGE_SECONDS = 24 * 3600
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(.*)$")
 
 
 @dataclass(frozen=True)
@@ -210,5 +218,504 @@ def carried_review(
                 "**Final Result:** Bugbot completed review - no issues found.\n"
             ),
         ),
+        from_head=sha,
+    )
+
+
+# --- Diff-invariant carry across a parent-merge retarget --------------------
+
+
+@dataclass(frozen=True)
+class BaseChangeDetail:
+    """Latest base-change event from GraphQL with branch names.
+
+    ``previous_change_at`` is the timestamp of the most recent base change or
+    base force-push strictly before ``created_at`` (``None`` when ``created_at``
+    is the pull request's only base event). Any review from before
+    ``previous_change_at`` reviewed a different base than ``old_base_ref``
+    (e.g. an attacker-chosen base before an intermediate retarget) and must
+    never carry.
+    """
+
+    created_at: str
+    old_base_ref: str
+    new_base_ref: str
+    previous_change_at: str | None = None
+
+
+@dataclass(frozen=True)
+class MergedParent:
+    """A closed, merged parent PR whose head branch was ``old_base_ref``."""
+
+    number: int
+    head_sha: str
+    landing_branch: str
+    merged_at: str
+
+
+@dataclass(frozen=True)
+class RetargetReads:
+    """Reads ``retarget_carried_review`` needs, extending ``Reads``."""
+
+    carry: Reads
+    # Latest base-change event with branch names, or None.
+    last_base_change_detail: Callable[[int], BaseChangeDetail | None]
+    # Closed, merged PRs whose head branch was ``old_base_ref``.
+    merged_parent_pulls: Callable[[str], list[MergedParent]]
+    # ``(status, files)`` from ``repos/{slug}/compare/{base}...{head}``.
+    compare: Callable[[str, str], tuple[str, list[dict]] | None]
+
+
+@dataclass(frozen=True)
+class RetargetCarryResult:
+    """Outcome of ``retarget_carried_review``, suitable for shadow logging."""
+
+    carried: Carried | None
+    would_carry: bool
+    reason: str
+    old_base_ref: str | None = None
+    parent_pr: int | None = None
+    from_head: str | None = None
+
+
+def normalize_patch(patch: str) -> str:
+    """Strip only ``@@ -a,b +c,d @@`` line numbers; keep every diff & context line."""
+    out: list[str] = []
+    for line in patch.splitlines():
+        m = _HUNK_HEADER.match(line)
+        if m:
+            out.append("@@" + m.group(1))
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def patches_equivalent(
+    old_files: list[dict],
+    new_files: list[dict],
+    *,
+    allow_subset: bool = False,
+) -> tuple[bool, str]:
+    """Return ``(equivalent, reason)`` for two GitHub compare file lists.
+
+    Fails closed on empty lists, lists at ``COMPARE_MAX_FILES`` (300),
+    malformed entries, or files missing ``patch`` (except added/removed files
+    whose blob ``sha`` matches).
+    """
+    if not old_files or not new_files:
+        return False, "empty-file-list"
+    if len(old_files) >= COMPARE_MAX_FILES or len(new_files) >= COMPARE_MAX_FILES:
+        return False, "over-compare-cap"
+
+    def index(files: list[dict]) -> dict[tuple[str, str, str], dict] | None:
+        by_key: dict[tuple[str, str, str], dict] = {}
+        for f in files:
+            if not isinstance(f, dict):
+                return None
+            name = f.get("filename")
+            status = f.get("status")
+            if not isinstance(name, str) or not name or not isinstance(status, str):
+                return None
+            prev = f.get("previous_filename")
+            prev_s = prev if isinstance(prev, str) else ""
+            key = (name, prev_s, status)
+            if key in by_key:
+                return None
+            by_key[key] = f
+        return by_key
+
+    old_map = index(old_files)
+    new_map = index(new_files)
+    if old_map is None or new_map is None:
+        return False, "malformed-compare-files"
+
+    if allow_subset:
+        if not set(new_map) <= set(old_map):
+            return False, "new-files-entered-diff"
+    elif set(new_map) != set(old_map):
+        return False, "file-set-mismatch"
+
+    for key, nf in new_map.items():
+        of = old_map[key]
+        op = of.get("patch")
+        np = nf.get("patch")
+        if isinstance(op, str) and isinstance(np, str):
+            if normalize_patch(op) != normalize_patch(np):
+                return False, f"patch-mismatch:{key[0]}"
+        else:
+            status = key[2]
+            osha = of.get("sha")
+            nsha = nf.get("sha")
+            if (
+                status in ("added", "removed")
+                and isinstance(osha, str)
+                and osha
+                and osha == nsha
+            ):
+                continue
+            return False, f"missing-patch:{key[0]}"
+    return True, "ok"
+
+
+def _iso_epoch(stamp: str) -> float | None:
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.timestamp() if dt.tzinfo is not None else None
+
+
+def _unique_merged_parent(
+    parents: list[MergedParent], target_base: str, changed_at: str
+) -> tuple[MergedParent | None, str]:
+    changed_epoch = _iso_epoch(changed_at)
+    if changed_epoch is None:
+        return None, "unparseable-base-change-time"
+    matched: list[MergedParent] = []
+    for p in parents:
+        if p.landing_branch != target_base or not p.head_sha:
+            continue
+        merged_epoch = _iso_epoch(p.merged_at)
+        if merged_epoch is None:
+            continue
+        delta = changed_epoch - merged_epoch
+        if 0 <= delta <= RETARGET_PARENT_MAX_AGE_SECONDS:
+            matched.append(p)
+    if not matched:
+        return None, "parent-not-merged"
+    if len(matched) > 1:
+        return None, "ambiguous-parent-branch"
+    return matched[0], "ok"
+
+
+def retarget_carried_review(
+    reads: RetargetReads,
+    *,
+    number: int,
+    head: str,
+    opened_at: str,
+    required: list[str],
+    signals: list[Signal],
+    current_base_ref: str,
+    current_base_sha: str | None,
+) -> RetargetCarryResult:
+    """Prove a clean pre-retarget Bugbot review carries across a parent merge.
+
+    Supports both:
+    - No-rebase path (``H == X``, FF/merge-commit parent merge): the parent's
+      head is an ancestor of ``current_base_sha`` and ``compare(main, H)`` is a
+      patch-equivalent subset of ``compare(old_base_sha, H)``.
+    - Rebased path (``H != X``, squash-merge/rebase parent merge): Bugbot
+      skipped ``H`` after the retarget, the prior reviewed head ``X`` has only
+      clean reviews in ``[opened_at, changed_at)``, and
+      ``compare(old_base_sha, X)`` matches ``compare(main, H)`` file-for-file.
+
+    Never relaxes trust-root/escalation checks (evaluated on ``main...H``).
+    """
+    if CARRIED_REVIEWER not in required:
+        return RetargetCarryResult(None, False, "bugbot-not-required")
+    if not current_base_sha:
+        return RetargetCarryResult(None, False, "no-current-base-sha")
+
+    detail = reads.last_base_change_detail(number)
+    if detail is None:
+        return RetargetCarryResult(None, False, "no-base-change-detail")
+    if detail.created_at <= opened_at:
+        return RetargetCarryResult(None, False, "base-change-predates-pr")
+    if detail.new_base_ref != current_base_ref:
+        return RetargetCarryResult(
+            None, False, "base-mismatch", old_base_ref=detail.old_base_ref
+        )
+    if not detail.old_base_ref or detail.old_base_ref == detail.new_base_ref:
+        return RetargetCarryResult(
+            None, False, "same-old-and-new-base", old_base_ref=detail.old_base_ref
+        )
+
+    parent, why = _unique_merged_parent(
+        reads.merged_parent_pulls(detail.old_base_ref),
+        current_base_ref,
+        detail.created_at,
+    )
+    if parent is None:
+        return RetargetCarryResult(None, False, why, old_base_ref=detail.old_base_ref)
+
+    reviewer = REVIEWERS[CARRIED_REVIEWER]
+    head_l = head.lower()
+    bugbot_signals = [s for s in signals if is_reviewer_run(s, reviewer)]
+    post_retarget = [
+        s
+        for s in bugbot_signals
+        if s.started_at is not None and str(s.started_at) >= detail.created_at
+    ]
+
+    # Path 1: No-rebase (H == X) after FF/merge-commit parent merge.
+    pre_retarget_reviews = [
+        s
+        for s in _reviews(bugbot_signals)
+        if s.started_at is not None
+        and opened_at <= str(s.started_at) < detail.created_at
+    ]
+    if not post_retarget and pre_retarget_reviews:
+        if detail.previous_change_at and any(
+            str(s.started_at) <= detail.previous_change_at for s in pre_retarget_reviews
+        ):
+            return RetargetCarryResult(
+                None,
+                False,
+                "review-predates-previous-base-change",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=head_l,
+            )
+        if any(not is_clean(s) or not s.completed_at for s in pre_retarget_reviews):
+            return RetargetCarryResult(
+                None,
+                False,
+                "pre-retarget-not-clean",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=head_l,
+            )
+        first = min(str(s.started_at) for s in pre_retarget_reviews)
+        if any(
+            not clean and at >= first for at, clean in reads.carry.pull_reviews(number)
+        ):
+            return RetargetCarryResult(
+                None,
+                False,
+                "red-pull-review-since",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=head_l,
+            )
+        if any(not p <= frozenset({number}) for p in reads.carry.run_pulls(head_l)):
+            return RetargetCarryResult(
+                None,
+                False,
+                "shared-run-pulls",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=head_l,
+            )
+        ancestry = reads.compare(parent.head_sha, current_base_sha)
+        if ancestry is None or ancestry[0] not in ("ahead", "identical"):
+            return RetargetCarryResult(
+                None,
+                False,
+                "parent-not-ancestor-of-base",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=head_l,
+            )
+        old_cmp = reads.compare(parent.head_sha, head_l)
+        new_cmp = reads.compare(current_base_sha, head_l)
+        if old_cmp is None or new_cmp is None:
+            return RetargetCarryResult(
+                None,
+                False,
+                "compare-unavailable",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=head_l,
+            )
+        eq, reason = patches_equivalent(old_cmp[1], new_cmp[1], allow_subset=True)
+        if not eq:
+            return RetargetCarryResult(
+                None,
+                False,
+                reason,
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=head_l,
+            )
+        clean = max(pre_retarget_reviews, key=lambda s: str(s.completed_at))
+        return RetargetCarryResult(
+            carried=Carried(
+                signal=Signal(
+                    app_slug=reviewer.app_slug,
+                    name=reviewer.check_name,
+                    conclusion=SUCCESS,
+                    started_at=detail.created_at,
+                    completed_at=clean.completed_at,
+                    app_id=clean.app_id,
+                    summary=(
+                        f"Carried across retarget from {detail.old_base_ref} "
+                        f"(merged #{parent.number}) with identical diff.\n"
+                        "**Final Result:** Bugbot completed review - no issues found.\n"
+                    ),
+                ),
+                from_head=head_l,
+            ),
+            would_carry=True,
+            reason="no-rebase-equivalent",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=head_l,
+        )
+
+    # Path 2: Rebased onto new base after retarget (H != X, Bugbot skipped H).
+    if not skipped_only(post_retarget):
+        return RetargetCarryResult(
+            None,
+            False,
+            "not-skipped-after-retarget",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+        )
+    skipped_at = min(
+        str(s.started_at) for s in post_retarget if is_reviewer_run(s, reviewer)
+    )
+    seen: set[str] = {head_l}
+    reviewed: list[tuple[str, list[Signal]]] = []
+    started = time.monotonic()
+    for sha in reads.carry.previous_heads(number, head_l):
+        sha = str(sha or "").lower()
+        if not sha or sha in seen:
+            continue
+        seen.add(sha)
+        if len(seen) > MAX_CANDIDATES + 1:
+            return RetargetCarryResult(
+                None,
+                False,
+                "too-many-previous-heads",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+            )
+        if time.monotonic() - started > READ_BUDGET_SECONDS:
+            return RetargetCarryResult(
+                None,
+                False,
+                "read-budget-exceeded",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+            )
+        runs = _reviews(reads.carry.signals(sha))
+        if runs:
+            reviewed.append((sha, runs))
+    before = [
+        (h, [s for s in r if str(s.started_at or "") < skipped_at]) for h, r in reviewed
+    ]
+    before = [(h, r) for h, r in before if r]
+    if not before:
+        return RetargetCarryResult(
+            None,
+            False,
+            "no-prior-reviewed-head",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+        )
+    sha, _ = max(before, key=lambda r: max(str(s.started_at or "") for s in r[1]))
+    runs = dict(reviewed)[sha]
+    if any(not is_clean(s) or not s.completed_at for s in runs):
+        return RetargetCarryResult(
+            None,
+            False,
+            "prior-head-not-clean",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=sha,
+        )
+    first = min(str(s.started_at or "") for s in runs)
+    for other, other_runs in reviewed:
+        if other != sha and any(
+            (not is_clean(s) or not s.completed_at)
+            and (not s.started_at or str(s.started_at) >= first)
+            for s in other_runs
+        ):
+            return RetargetCarryResult(
+                None,
+                False,
+                "newer-red-head",
+                old_base_ref=detail.old_base_ref,
+                parent_pr=parent.number,
+                from_head=sha,
+            )
+    if any(
+        not s.started_at
+        or str(s.started_at) < opened_at
+        or str(s.started_at) >= detail.created_at
+        for s in runs
+    ):
+        return RetargetCarryResult(
+            None,
+            False,
+            "review-not-pre-retarget",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=sha,
+        )
+    if detail.previous_change_at and any(
+        str(s.started_at) <= detail.previous_change_at for s in runs
+    ):
+        return RetargetCarryResult(
+            None,
+            False,
+            "review-predates-previous-base-change",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=sha,
+        )
+    if any(not clean and at >= first for at, clean in reads.carry.pull_reviews(number)):
+        return RetargetCarryResult(
+            None,
+            False,
+            "red-pull-review-since",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=sha,
+        )
+    if any(not p <= frozenset({number}) for p in reads.carry.run_pulls(sha)):
+        return RetargetCarryResult(
+            None,
+            False,
+            "shared-run-pulls",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=sha,
+        )
+    old_cmp = reads.compare(parent.head_sha, sha)
+    new_cmp = reads.compare(current_base_sha, head_l)
+    if old_cmp is None or new_cmp is None:
+        return RetargetCarryResult(
+            None,
+            False,
+            "compare-unavailable",
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=sha,
+        )
+    eq, reason = patches_equivalent(old_cmp[1], new_cmp[1], allow_subset=False)
+    if not eq:
+        return RetargetCarryResult(
+            None,
+            False,
+            reason,
+            old_base_ref=detail.old_base_ref,
+            parent_pr=parent.number,
+            from_head=sha,
+        )
+    clean = max(runs, key=lambda s: str(s.completed_at))
+    return RetargetCarryResult(
+        carried=Carried(
+            signal=Signal(
+                app_slug=reviewer.app_slug,
+                name=reviewer.check_name,
+                conclusion=SUCCESS,
+                started_at=skipped_at,
+                completed_at=clean.completed_at,
+                app_id=clean.app_id,
+                summary=(
+                    f"Carried from {sha[:12]} across retarget from "
+                    f"{detail.old_base_ref} (merged #{parent.number}) with "
+                    "identical patch.\n"
+                    "**Final Result:** Bugbot completed review - no issues found.\n"
+                ),
+            ),
+            from_head=sha,
+        ),
+        would_carry=True,
+        reason="rebased-patch-equivalent",
+        old_base_ref=detail.old_base_ref,
+        parent_pr=parent.number,
         from_head=sha,
     )
