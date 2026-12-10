@@ -167,8 +167,12 @@ def _shared_head_undecided(exc: github.GitHubError) -> Decision:
     """
     return _failed(
         f"could not check that the AI review is for this pull request — {exc}",
-        "The approver will not retry this. Close the other pull requests that "
-        "contain this commit, then run the gate again.",
+        "The approver will not retry this. Push a new commit here (an empty "
+        "commit is enough) so the reviewer reviews this pull request's own "
+        "head, then run the gate again (closing other pull requests alone "
+        "does not clear this because commit search still lists closed ones). "
+        "Or ask someone with write access (not the author) to approve this "
+        "commit.",
         rerun_helps=False,
     )
 
@@ -899,6 +903,26 @@ def _split_by_opening(
     return current, earlier
 
 
+def _latest_review_started_at(required: list[str], signals: list[Signal]) -> str | None:
+    """Latest ``started_at`` among the deciding runs of ``required`` reviewers.
+
+    Returns ``None`` if any required reviewer has no deciding run with a known
+    start time (fails closed: no candidate pre-filtering in
+    ``other_pulls_containing``).
+    """
+    starts: list[str] = []
+    for key in required:
+        rv = reviewers.REVIEWERS[key]
+        mine = [s for s in signals if is_reviewer_run(s, rv) and not is_no_review(s)]
+        if not mine:
+            return None
+        latest = max(mine, key=lambda s: s.completed_at or "")
+        if not latest.started_at:
+            return None
+        starts.append(latest.started_at)
+    return max(starts) if starts else None
+
+
 def _tied_to_this_pull(
     slug: str,
     pull: github.PullRef,
@@ -914,12 +938,18 @@ def _tied_to_this_pull(
     last changed, and only if no other pull request contains this commit.
     """
     changed = github.last_base_change(slug, pull.number)
+    cutoff = changed if (changed is not None and changed > opened_at) else opened_at
+    current, earlier = _split_by_opening(signals, cutoff)
     if changed is not None and changed > opened_at:
-        current, earlier = _split_by_opening(signals, changed)
         decision = decide(required, current, earlier=earlier)
         if decision.outcome != SUCCESS:
             return decision
-    return _sole_pull(slug, pull, decision)
+    return _sole_pull(
+        slug,
+        pull,
+        decision,
+        run_started_at=_latest_review_started_at(required, current),
+    )
 
 
 def _reported_on(s: Signal) -> bool:
@@ -983,10 +1013,23 @@ def _accepted_review_is_current(
     )
 
 
-def _sole_pull(slug: str, pull: github.PullRef, decision: Decision) -> Decision:
+def _sole_pull(
+    slug: str,
+    pull: github.PullRef,
+    decision: Decision,
+    *,
+    run_started_at: str | None = None,
+) -> Decision:
     """Keep ``decision`` only if no other pull request contains the head commit."""
+    kwargs: dict[str, str] = {}
+    if run_started_at:
+        kwargs["run_started_at"] = run_started_at
+    if pull.head_ref:
+        kwargs["head_ref"] = pull.head_ref
     try:
-        others = github.other_pulls_containing(slug, pull.head_sha, pull.number)
+        others = github.other_pulls_containing(
+            slug, pull.head_sha, pull.number, **kwargs
+        )
     except github.NotIndexedYetError as exc:
         return Decision(
             outcome=PENDING,
@@ -1030,9 +1073,10 @@ def _shared_commit_summary(others: list[int], reasons: dict[int, str]) -> str:
             "cannot be tied to this one."
         )
         todo.append(
-            f"- If {_refs(same)} duplicates this pull request, close it. Otherwise "
-            "push a new commit here so the reviewer reviews this pull request's "
-            "own head."
+            f"- Push a new commit here (an empty one is enough) so the reviewer "
+            f"reviews this pull request's own head (closing {_refs(same)} alone "
+            "does not clear this check because commit search still lists closed "
+            "pull requests)."
         )
     if contains:
         lines.append(

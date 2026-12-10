@@ -205,6 +205,7 @@ def test_review_after_opening_but_for_another_pull_request_does_not_count(
         "base_ref_changed",
         "automatic_base_change_succeeded",
         "automatic_base_change_failed",
+        "base_ref_force_pushed",
     ],
 )
 def test_review_from_before_a_base_change_does_not_count(mocker, tmp_path, base_event):

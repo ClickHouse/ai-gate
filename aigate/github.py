@@ -47,6 +47,9 @@ class PullRef:
     base_ref: str
     # When the pull request was opened (ISO 8601), if the source carried it.
     created_at: str | None = None
+    # The head branch name, if the source carried it (used to recognise stack
+    # children whose base ends at this branch without spending commit lookups).
+    head_ref: str | None = None
 
 
 # Every gh call gets a timeout, so a hung gh fails this run instead of hanging
@@ -437,6 +440,7 @@ def resolve_pull(event: dict, slug: str) -> PullRef:
             pr["head"]["sha"],
             _landing_ref(pr, f"{slug}#{pr['number']}"),
             pr.get("created_at"),
+            (pr.get("head") or {}).get("ref") or None,
         )
 
     check_run = event.get("check_run")
@@ -447,8 +451,13 @@ def resolve_pull(event: dict, slug: str) -> PullRef:
             # stack: where the pull request lands is read from the pull
             # request itself, as for every other trigger.
             p = prs[0]
-            landed = pull_ref(slug, p["number"]).base_ref
-            return PullRef(p["number"], p["head"]["sha"], landed)
+            live = pull_ref(slug, p["number"])
+            return PullRef(
+                p["number"],
+                p["head"]["sha"],
+                live.base_ref,
+                head_ref=(p.get("head") or {}).get("ref") or live.head_ref,
+            )
         head_sha = check_run.get("head_sha")
         if head_sha:
             return _pull_for_sha(slug, head_sha)
@@ -470,6 +479,7 @@ def _pull_for_sha(slug: str, sha: str) -> PullRef:
         p["head"]["sha"],
         _landing_ref(p, f"{slug}#{p['number']}"),
         p.get("created_at"),
+        (p.get("head") or {}).get("ref") or None,
     )
 
 
@@ -490,7 +500,15 @@ def open_pull_refs_for_sha(slug: str, sha: str) -> list[PullRef]:
             head = (p.get("head") or {}).get("sha")
             base = landing_branch(p)
             if head == sha and base is not None:
-                out.append(PullRef(p["number"], head, base, p.get("created_at")))
+                out.append(
+                    PullRef(
+                        p["number"],
+                        head,
+                        base,
+                        p.get("created_at"),
+                        (p.get("head") or {}).get("ref") or None,
+                    )
+                )
     return out
 
 
@@ -505,7 +523,9 @@ _MAX_SHARED_HEAD_LOOKUPS = 40
 _PULL_COMMITS_CAP = 250
 # How long a shared-commit answer is reused while the gate polls.
 _SHARED_COMMIT_TTL_SECONDS = 120
-_shared_commit_cache: dict[tuple[str, str, int], tuple[float, list[int]]] = {}
+_shared_commit_cache: dict[
+    tuple[str, str, int, str | None, str | None], tuple[float, list[int]]
+] = {}
 # Why each listed pull request counts, for the gate's message: SAME_HEAD (an
 # open one with this exact head) or CONTAINS (the commit is in its commits:
 # its head at some point). Filled by ``other_pulls_containing``.
@@ -523,7 +543,26 @@ class NotIndexedYetError(GitHubError):
     """The commit search does not list this pull request yet."""
 
 
-def other_pulls_containing(slug: str, sha: str, number: int) -> list[int]:
+def _iso_epoch(stamp: object) -> float | None:
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    from datetime import datetime
+
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.timestamp() if dt.tzinfo is not None else None
+
+
+def other_pulls_containing(
+    slug: str,
+    sha: str,
+    number: int,
+    *,
+    run_started_at: str | None = None,
+    head_ref: str | None = None,
+) -> list[int]:
     """Return every other pull request, open or closed, that contains ``sha``.
 
     A check run belongs to a commit, and a clean review leaves nothing on the
@@ -533,8 +572,18 @@ def other_pulls_containing(slug: str, sha: str, number: int) -> list[int]:
     ``commits/{sha}/pulls`` lists open and merged pull requests; the commit
     search also finds closed ones. The search must list ``number`` itself,
     which shows the token can see pull requests and the index has caught up.
+
+    ``run_started_at``: when the clean review being attributed started (ISO
+    8601 UTC). Search hits created strictly after that could never have
+    triggered that review, so they are skipped before spending commit-list
+    lookups (which also keeps large stacks and SHA-mentioning stack tables
+    under ``_MAX_SHARED_HEAD_LOOKUPS``). ``head_ref``: this pull request's
+    head branch name; an associated pull request from ``commits/{sha}/pulls``
+    whose base is ``head_ref`` and whose head is not ``sha`` is a child
+    stacked on top of this branch and is skipped from ``associated`` (if the
+    commit somehow appears in it, ``search/issues`` still finds it).
     """
-    key = (slug, sha, number)
+    key = (slug, sha, number, run_started_at, head_ref)
     cached = _shared_commit_cache.get(key)
     if cached is not None and time.monotonic() - cached[0] < _SHARED_COMMIT_TTL_SECONDS:
         return cached[1]
@@ -549,6 +598,15 @@ def other_pulls_containing(slug: str, sha: str, number: int) -> list[int]:
         if ((p.get("head") or {}).get("sha") or "").lower() == sha.lower():
             found.add(p["number"])
             reasons[p["number"]] = SAME_HEAD
+        elif (
+            head_ref
+            and ((p.get("base") or {}).get("ref") or "") == head_ref
+            and ((p.get("base") or {}).get("sha") or "").lower() == sha.lower()
+        ):
+            # Stacked directly on top of this PR's branch AND its base commit
+            # tip literally IS sha: sha cannot be in this child's commits and
+            # could never have been its head, so skip the extra commits lookup.
+            continue
         else:
             # GitHub also associates a pull request whose BASE branch ends at
             # this commit (one stacked on top of this branch): that does not
@@ -584,11 +642,28 @@ def other_pulls_containing(slug: str, sha: str, number: int) -> list[int]:
             f"searching for pull requests on {sha[:8]}: {total} hits, "
             f"more than one page of {len(items)}"
         )
-    hits = {int(i["number"]) for i in items if isinstance(i, dict) and "number" in i}
-    if number not in hits:
+    all_hits = {
+        int(i["number"]) for i in items if isinstance(i, dict) and "number" in i
+    }
+    if number not in all_hits:
         raise NotIndexedYetError(
             f"the commit search does not list #{number} for {sha[:8]} yet"
         )
+    run_epoch = _iso_epoch(run_started_at)
+    hits: set[int] = set()
+    for i in items:
+        if not (isinstance(i, dict) and "number" in i):
+            continue
+        n = int(i["number"])
+        if n == number:
+            continue
+        if run_epoch is not None:
+            created = _iso_epoch(i.get("created_at"))
+            if created is not None and created > run_epoch:
+                # Opened after the reviewer run started: could never have
+                # triggered that review.
+                continue
+        hits.add(n)
     candidates = (hits | associated) - found - {number}
     # Confirm the commit is in the pull request before it counts. The cap is
     # on pull requests that contain it, so a long list of text mentions is
@@ -618,21 +693,31 @@ def other_pulls_containing(slug: str, sha: str, number: int) -> list[int]:
     found.discard(number)
     result = sorted(found)
     _shared_commit_cache[key] = (time.monotonic(), result)
-    _shared_commit_reasons[key] = {n: reasons.get(n, CONTAINS) for n in result}
+    _shared_commit_reasons[(slug, sha, number)] = {
+        n: reasons.get(n, CONTAINS) for n in result
+    }
     return result
 
 
-# Timeline events that change a pull request's base branch. A person's
-# retarget is ``base_ref_changed``; GitHub's own (a native stack's next pull
-# request when the one below merges, or the base branch deleted after a merge)
-# is ``automatic_base_change_succeeded``, and a failed attempt is counted too.
-# Each can change the diff under review without a push, so a review from
-# before it is of another change.
+# Timeline events that change a pull request's base branch or rewrite its
+# history. A person's retarget is ``base_ref_changed``; GitHub's own (a native
+# stack's next pull request when the one below merges, or the base branch
+# deleted after a merge) is ``automatic_base_change_succeeded`` (and a failed
+# attempt is counted too); a force-push to the base branch itself (verified
+# live on branch-protection-canary#69) is ``base_ref_force_pushed``, which
+# widens the pull request's diff without moving its head or firing
+# ``base_ref_changed``. Each can change the diff under review without a push,
+# so a review from before it is of another change.
+#
+# Note: ``base_ref_force_pushed`` invalidates prior reviews whenever the gate
+# or proof re-evaluates; immediate re-evaluation upon a base-branch force-push
+# requires the forced-push webhook handler (stacked PR #6685).
 BASE_CHANGE_EVENTS = frozenset(
     {
         "base_ref_changed",
         "automatic_base_change_succeeded",
         "automatic_base_change_failed",
+        "base_ref_force_pushed",
     }
 )
 
@@ -684,6 +769,7 @@ def pull_ref(slug: str, pr_number: int) -> PullRef:
         data["head"]["sha"],
         _landing_ref(data, f"{slug}#{pr_number}"),
         data.get("created_at"),
+        (data.get("head") or {}).get("ref") or None,
     )
 
 

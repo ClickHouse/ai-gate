@@ -72,6 +72,73 @@ def test_a_pr_stacked_on_top_is_not_counted(mocker):
     assert other_pulls_containing(SLUG, SHA, 20804) == []
 
 
+def test_stack_child_matching_head_ref_skips_commit_lookup(mocker):
+    child = {
+        "number": 20794,
+        "head": {"sha": "d" * 40, "ref": "feat-child"},
+        "base": {"sha": SHA, "ref": "feat-parent"},
+    }
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA), child],
+        hits=[20804],
+        commits={},
+    )
+    assert other_pulls_containing(SLUG, SHA, 20804, head_ref="feat-parent") == []
+    assert github._gh_list.call_count == 0
+
+
+def test_matching_base_ref_with_different_base_sha_is_still_checked(mocker):
+    # Cross-repo ref collision or a PR whose base moved past SHA: base.sha != SHA
+    # must NOT skip the pulls/{n}/commits lookup.
+    other = {
+        "number": 20795,
+        "head": {"sha": "d" * 40, "ref": "other-branch"},
+        "base": {"sha": "0" * 40, "ref": "feat-parent"},
+    }
+    _wire(
+        mocker,
+        associated=[_pr(20804, SHA), other],
+        hits=[20804],
+        commits={20795: [SHA, "d" * 40]},
+    )
+    assert other_pulls_containing(SLUG, SHA, 20804, head_ref="feat-parent") == [20795]
+    assert github._gh_list.call_count == 1
+
+
+def test_search_hits_created_after_review_started_are_skipped(mocker):
+    # 50 later PRs (e.g. stacked PRs or stack-summary comments mentioning SHA)
+    # opened after the clean review started could never have triggered it and
+    # must not burn the 40-lookup budget.
+    later = [{"number": n, "created_at": "2026-12-10T11:00:00Z"} for n in range(1, 51)]
+    decoy = {"number": 99, "created_at": "2026-12-10T09:50:00Z"}
+    items = [{"number": 20804, "created_at": "2026-12-10T09:00:00Z"}, *later, decoy]
+
+    def gh_json(args):
+        if args[0].endswith("/pulls") and "commits/" in args[0]:
+            return [_pr(20804, SHA)]
+        if args[0] == "search/issues":
+            return {
+                "items": items,
+                "total_count": len(items),
+                "incomplete_results": False,
+            }
+        raise AssertionError(args)
+
+    mocker.patch.object(github, "gh_json", side_effect=gh_json)
+    mocker.patch.object(
+        github,
+        "_gh_list",
+        side_effect=lambda path: [{"sha": SHA}] if "/pulls/99/" in path else [],
+    )
+    # Decoy #99 opened before the review started IS checked and caught; the 50
+    # later PRs are skipped with zero commit-list lookups.
+    assert other_pulls_containing(
+        SLUG, SHA, 20804, run_started_at="2026-12-10T10:00:00Z"
+    ) == [99]
+    assert github._gh_list.call_count == 1
+
+
 def test_another_pr_with_the_same_head_is_counted(mocker):
     _wire(
         mocker,
@@ -185,10 +252,11 @@ class TestTheMessage:
 
         return cli._shared_commit_summary(others, reasons)
 
-    def test_a_same_head_duplicate_says_so_and_offers_closing_it(self):
+    def test_a_same_head_duplicate_says_so_and_asks_for_a_new_commit(self):
         text = self._summary([30000], {30000: github.SAME_HEAD})
         assert "#30000 has this exact commit as head" in text
-        assert "If #30000 duplicates this pull request, close it" in text
+        assert "Push a new commit here" in text
+        assert "closing #30000 alone does not clear this check" in text
 
     def test_a_pushed_past_pr_asks_for_a_new_commit_not_a_close(self):
         text = self._summary([30001], {30001: github.CONTAINS})
