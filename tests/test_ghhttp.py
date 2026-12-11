@@ -156,6 +156,33 @@ def test_a_read_sends_what_gh_sends_and_answers_like_gh(server):
     assert sent["body"] == b""
 
 
+def test_a_review_post_5xx_keeps_gh_stderr_and_carries_the_request_id(server):
+    server.routes[("POST", "/repos/o/r/pulls/7/reviews")] = (
+        502,
+        {"X-GitHub-Request-Id": "REQ-9"},
+        {"message": "Server Error", "secret": "ghs_" + "b" * 16},
+    )
+    proc = github._run(
+        [
+            "gh",
+            "api",
+            "--method",
+            "POST",
+            "repos/o/r/pulls/7/reviews",
+            "-f",
+            "commit_id=" + "a" * 40,
+            "-f",
+            "event=APPROVE",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert proc.stderr == "gh: Server Error (HTTP 502)\n"
+    assert proc.github_request_id == "REQ-9"
+    assert "ghs_" in proc.stdout  # the body stays on stdout; the log redacts it
+
+
 def test_a_404_reads_as_gh_s_own_error(server):
     proc = github._run(["gh", "api", "repos/o/r"], capture_output=True, text=True)
     assert proc.returncode == 1

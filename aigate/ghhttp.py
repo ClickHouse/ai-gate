@@ -568,7 +568,12 @@ def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str] | No
         while True:
             status, headers, data = _follow(method, path, body, deadline, read)
             if status >= 300:
-                return _done(cmd, 1, data, _error_text(status, data))
+                proc = _done(cmd, 1, data, _error_text(status, data))
+                # The review POST logs this on a 5xx (ghapi._log_review_server_error).
+                # stderr stays gh's own text; the id is not part of that text.
+                if status >= 500:
+                    proc.github_request_id = headers.get("x-github-request-id", "")  # type: ignore[attr-defined]
+                return proc
             if graphql:
                 problem = _graphql_errors(data)
                 if problem is not None:
