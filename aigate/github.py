@@ -787,17 +787,81 @@ BASE_CHANGE_EVENTS = frozenset(
 )
 
 
+def base_changes_from(events: object, *, strict: bool = False) -> list:
+    """The ``carry.BaseChange`` entries among timeline ``events``, oldest first.
+
+    Events of other kinds are left out, and so is a base change without a
+    time, unless ``strict``: then that raises ``GitHubError`` (one that cannot
+    be placed proves nothing).
+    """
+    from .carry import BaseChange
+
+    found = []
+    for event in events if isinstance(events, list) else []:
+        if isinstance(event, dict) and event.get("event") in BASE_CHANGE_EVENTS:
+            at = event.get("created_at")
+            if isinstance(at, str) and at:
+                found.append(BaseChange(at, str(event["event"])))
+            elif strict:
+                raise GitHubError("timeline: a base change without a time")
+    return sorted(found, key=lambda c: c.created_at)
+
+
+def _timeline_events(slug: str, number: int, *, strict: bool = False) -> list:
+    pages = gh_json([f"repos/{slug}/issues/{number}/timeline", "--paginate", "--slurp"])
+    if strict and (
+        not isinstance(pages, list) or not all(isinstance(p, list) for p in pages)
+    ):
+        raise GitHubError("timeline: a page that is not a list")
+    return [
+        event
+        for page in (pages if isinstance(pages, list) else [])
+        for event in (page if isinstance(page, list) else [])
+    ]
+
+
+def base_changes(slug: str, number: int) -> list:
+    """Every change of ``number``'s base on its timeline (``carry.BaseChange``);
+    raises on a malformed page or one without a time."""
+    return base_changes_from(_timeline_events(slug, number, strict=True), strict=True)
+
+
 def last_base_change(slug: str, number: int) -> str | None:
     """Return when ``number``'s base branch was last changed, or ``None``."""
-    pages = gh_json([f"repos/{slug}/issues/{number}/timeline", "--paginate", "--slurp"])
-    latest: str | None = None
-    for page in pages if isinstance(pages, list) else []:
-        for event in page if isinstance(page, list) else []:
-            if isinstance(event, dict) and event.get("event") in BASE_CHANGE_EVENTS:
-                at = event.get("created_at")
-                if isinstance(at, str) and (latest is None or at > latest):
-                    latest = at
-    return latest
+    changes = base_changes_from(_timeline_events(slug, number))
+    return changes[-1].created_at if changes else None
+
+
+def activity_from(data: object) -> list:
+    """``repos/{slug}/activity`` entries as ``carry.BranchActivity``, newest
+    first. Raises ``GitHubError`` on anything but a list of whole entries: a
+    tip that cannot be read proves nothing."""
+    from .carry import BranchActivity
+
+    if not isinstance(data, list):
+        raise GitHubError("branch activity: unexpected reply")
+    found = []
+    for entry in data:
+        fields = (
+            [entry.get(k) for k in ("timestamp", "activity_type", "before", "after")]
+            if isinstance(entry, dict)
+            else []
+        )
+        texts = [f for f in fields if isinstance(f, str) and f]
+        if len(texts) != 4:
+            raise GitHubError("branch activity: an entry without its tips or time")
+        found.append(BranchActivity(*texts))
+    return sorted(found, key=lambda a: a.timestamp, reverse=True)
+
+
+def branch_activity(slug: str, ref: str) -> list:
+    """The newest page of ``ref``'s activity (``carry.BranchActivity``)."""
+    from .carry import BRANCH_ACTIVITY_PAGE
+
+    query = urllib.parse.urlencode(
+        {"ref": f"refs/heads/{ref}", "per_page": BRANCH_ACTIVITY_PAGE}
+    )
+    return activity_from(gh_json([f"repos/{slug}/activity?{query}"]))
 
 
 def landing_branch(pull: dict) -> str | None:
@@ -2042,6 +2106,108 @@ def compare_files(
     if not isinstance(files, list):
         return None
     return data["status"], [f for f in files if isinstance(f, dict)]
+
+
+def comparison_from(data: object):
+    """A ``compare`` reply as ``carry.Comparison``. Raises ``GitHubError`` on
+    anything but a whole reply (every file an object, a merge base): a diff
+    read in part proves nothing."""
+    from .carry import Comparison
+
+    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+        raise GitHubError("compare: unexpected reply")
+    files = data.get("files")
+    base = (data.get("merge_base_commit") or {}).get("sha")
+    if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+        raise GitHubError("compare: a reply without its files")
+    if not isinstance(base, str) or not _SHA40.match(base.lower()):
+        raise GitHubError("compare: a reply without its merge base")
+    return Comparison(files, base.lower())
+
+
+def comparison(slug: str, base: str, head: str):
+    """``compare/{base}...{head}`` as ``carry.Comparison``, or None on 404.
+    ``base`` may be a branch name (quoted: it can hold a slash)."""
+    b = urllib.parse.quote(base, safe="")
+    h = urllib.parse.quote(head, safe="")
+    try:
+        data = gh_json([f"repos/{slug}/compare/{b}...{h}"])
+    except GitHubError as exc:
+        if _is_missing(exc):
+            return None
+        raise
+    return comparison_from(data)
+
+
+def tree_entries_query(paths: list[str]) -> str:
+    """The GraphQL query for the blob and mode of each of ``paths`` in one
+    commit (variables ``owner``, ``name``, ``oid``)."""
+    fields = " ".join(
+        f"f{i}: file(path: {json.dumps(path)}) {{ oid mode }}"
+        for i, path in enumerate(paths)
+    )
+    return (
+        "query($owner: String!, $name: String!, $oid: GitObjectID!) "
+        "{ repository(owner: $owner, name: $name) "
+        f"{{ object(oid: $oid) {{ ... on Commit {{ {fields} }} }} }} }}"
+    )
+
+
+def tree_entries_from(data: object, paths: list[str]) -> dict[str, tuple[str, int]]:
+    """``tree_entries_query``'s reply as ``{path: (blob oid, mode)}``. Raises
+    ``GitHubError`` on errors or a missing entry: each path is one the commit
+    must have."""
+    if isinstance(data, dict) and data.get("errors"):
+        raise GitHubError("tree entries: GraphQL errors")
+    node: object = data
+    for key in ("data", "repository", "object"):
+        node = node.get(key) if isinstance(node, dict) else None
+    if not isinstance(node, dict):
+        raise GitHubError("tree entries: no commit in the reply")
+    found: dict[str, tuple[str, int]] = {}
+    for i, path in enumerate(paths):
+        entry = node.get(f"f{i}")
+        oid = entry.get("oid") if isinstance(entry, dict) else None
+        mode = entry.get("mode") if isinstance(entry, dict) else None
+        if not isinstance(oid, str) or not isinstance(mode, int):
+            raise GitHubError(f"tree entries: no entry for {path!r}")
+        found[path] = (oid.lower(), mode)
+    return found
+
+
+def tree_entries(slug: str, sha: str, paths: list[str]) -> dict[str, tuple[str, int]]:
+    """The blob and mode of each of ``paths`` in commit ``sha``."""
+    if not paths:
+        return {}
+    owner, name = slug.split("/", 1)
+    data = gh_json(
+        [
+            "graphql",
+            "-f",
+            f"query={tree_entries_query(paths)}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-f",
+            f"oid={sha}",
+        ]
+    )
+    return tree_entries_from(data, paths)
+
+
+def base_push_reads(slug: str, carry=None):
+    """``carry.BasePushReads`` backed by these ``gh`` reads (``carry``: the
+    ``carry.Reads`` to share with an earlier carry, or fresh ones)."""
+    from .carry import BasePushReads
+
+    return BasePushReads(
+        carry=carry if carry is not None else carry_reads(slug),
+        base_changes=lambda n: base_changes(slug, n),
+        branch_activity=lambda ref: branch_activity(slug, ref),
+        compare=lambda base, head: comparison(slug, base, head),
+        tree_entries=lambda sha, paths: tree_entries(slug, sha, paths),
+    )
 
 
 def retarget_reads(slug: str):

@@ -43,6 +43,10 @@ What is carried is the review's verdict on the same change. It now meets a
 newer base that was not reviewed with it, as when GitHub merges an approved
 pull request onto a moved base.
 
+A force-push of the base (each pull request above the bottom of a rebased
+stack gets one) is no carry here: ``base_push_carried_review`` covers it, by
+proving the pull request's diff unchanged rather than trusting the skip.
+
 Anything unreadable raises, and the caller treats that as no carry: the gate
 waits for a review as before. The reads are passed in (``Reads``), so the
 gate (``gh``) and the approver's proof (its own REST client) apply this one
@@ -55,7 +59,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from .gate import SUCCESS, Signal, is_clean, is_no_review, is_reviewer_run, is_skipped
 from .reviewers import REVIEWERS
@@ -102,12 +106,38 @@ class Reads:
     pull_reviews: Callable[[int], list[tuple[str, bool]]]
 
 
+def remembered(reads: Reads) -> Reads:
+    """``reads`` that read each thing once: the two carries a gate run tries
+    share their reads, and the second costs no calls or time budget."""
+    memo: dict[tuple, object] = {}
+
+    def once(name: str, fn: Callable) -> Callable:
+        def call(*args):
+            key = (name, *args)
+            if key not in memo:
+                memo[key] = fn(*args)
+            return memo[key]
+
+        return call
+
+    return Reads(
+        signals=once("signals", reads.signals),
+        previous_heads=once("previous_heads", reads.previous_heads),
+        run_pulls=once("run_pulls", reads.run_pulls),
+        last_base_change=once("last_base_change", reads.last_base_change),
+        pull_reviews=once("pull_reviews", reads.pull_reviews),
+    )
+
+
 @dataclass(frozen=True)
 class Carried:
     """The review carried to the head, and where it came from."""
 
     signal: Signal
     from_head: str
+    # Carried over a force-push of the base, on a diff proven unchanged
+    # (``base_push_carried_review``).
+    over_base_push: bool = False
 
 
 def skipped_only(signals: list[Signal]) -> bool:
@@ -125,36 +155,18 @@ def _reviews(runs: list[Signal]) -> list[Signal]:
     return [s for s in runs if is_reviewer_run(s, reviewer) and not is_no_review(s)]
 
 
-def carried_review(
-    reads: Reads,
-    *,
-    number: int,
-    head: str,
-    opened_at: str,
-    required: list[str],
-    signals: list[Signal],
-) -> Carried | None:
-    """The clean review of the earlier head Bugbot's skip refers to, or None.
+def _last_clean_review(
+    reads: Reads, *, number: int, head: str, skipped_at: str
+) -> tuple[str, list[Signal]] | None:
+    """The head Bugbot reviewed last before ``skipped_at``, and its reviews,
+    when that history is spotless; None otherwise.
 
-    ``signals`` are the head's runs that belong to this pull request (after
-    it was opened and after its base last changed).
+    Spotless: every review of that head is a finished clean one, no other head
+    has a red or unfinished review that started after it was first reviewed,
+    Bugbot posted no review on the pull request but a clean one since then,
+    and no run on it names another pull request. Every earlier head is read
+    (``MAX_CANDIDATES``, ``READ_BUDGET_SECONDS``); more is None.
     """
-    if CARRIED_REVIEWER not in required or not skipped_only(signals):
-        return None
-    changed = reads.last_base_change(number)
-    not_before = changed if changed and changed > opened_at else opened_at
-    reviewer = REVIEWERS[CARRIED_REVIEWER]
-    # The skip must be about this pull request as it is now: a skip from
-    # before its base last changed answers a different comparison.
-    if any(
-        not s.started_at or str(s.started_at) < not_before
-        for s in signals
-        if is_reviewer_run(s, reviewer)
-    ):
-        return None
-    # Bugbot's skip compares against its last review before the skip: a review
-    # that came later (a head pushed after the skip) is not what it compared.
-    skipped_at = min(str(s.started_at) for s in signals if is_reviewer_run(s, reviewer))
     head = head.lower()
     seen: set[str] = {head}
     reviewed: list[tuple[str, list[Signal]]] = []
@@ -195,13 +207,50 @@ def carried_review(
             for s in runs
         ):
             return None
-    if any(not s.started_at or str(s.started_at) < not_before for s in reviews):
-        return None
     # A red review on a commit no longer listed (squashed or force-pushed
     # away) still shows as Bugbot's review on the pull request.
     if any(not clean and at >= first for at, clean in reads.pull_reviews(number)):
         return None
     if any(not p <= frozenset({number}) for p in reads.run_pulls(sha)):
+        return None
+    return sha, reviews
+
+
+def carried_review(
+    reads: Reads,
+    *,
+    number: int,
+    head: str,
+    opened_at: str,
+    required: list[str],
+    signals: list[Signal],
+) -> Carried | None:
+    """The clean review of the earlier head Bugbot's skip refers to, or None.
+
+    ``signals`` are the head's runs that belong to this pull request (after
+    it was opened and after its base last changed).
+    """
+    if CARRIED_REVIEWER not in required or not skipped_only(signals):
+        return None
+    changed = reads.last_base_change(number)
+    not_before = changed if changed and changed > opened_at else opened_at
+    reviewer = REVIEWERS[CARRIED_REVIEWER]
+    # The skip must be about this pull request as it is now: a skip from
+    # before its base last changed answers a different comparison.
+    if any(
+        not s.started_at or str(s.started_at) < not_before
+        for s in signals
+        if is_reviewer_run(s, reviewer)
+    ):
+        return None
+    # Bugbot's skip compares against its last review before the skip: a review
+    # that came later (a head pushed after the skip) is not what it compared.
+    skipped_at = min(str(s.started_at) for s in signals if is_reviewer_run(s, reviewer))
+    found = _last_clean_review(reads, number=number, head=head, skipped_at=skipped_at)
+    if found is None:
+        return None
+    sha, reviews = found
+    if any(not s.started_at or str(s.started_at) < not_before for s in reviews):
         return None
     clean = max(reviews, key=lambda s: str(s.completed_at))
     return Carried(
@@ -219,6 +268,303 @@ def carried_review(
             ),
         ),
         from_head=sha,
+    )
+
+
+# --- Diff-proven carry across a force-push of the base -----------------------
+#
+# A stack is rebased by force-pushing every branch in it: each pull request
+# above the bottom gets ``base_ref_force_pushed`` on its timeline, and Bugbot
+# skips its new head. ``carried_review`` refuses a review from before a base
+# change, rightly: rewriting the base can widen the pull request's diff
+# without moving its head. Here the gate proves the diff did not widen
+# instead of trusting the skip alone.
+
+# Base branch activities read (one page, newest first) when looking for its
+# tip at the time of a review; a review older than the page is no carry.
+BRANCH_ACTIVITY_PAGE = 100
+# Tips compared at most for one review; more is no carry.
+MAX_BASE_TIPS = 4
+# Files in the pull request's diff whose blobs are read on each side; a
+# larger diff is no carry.
+MAX_PROVEN_FILES = 100
+
+
+@dataclass(frozen=True)
+class BaseChange:
+    """One base change on the pull request's timeline (``BASE_CHANGE_EVENTS``)."""
+
+    created_at: str
+    event: str
+
+
+@dataclass(frozen=True)
+class BranchActivity:
+    """One entry of ``repos/{slug}/activity`` for a branch: a push of any kind,
+    a merge, a creation or a deletion, with the tip before and after it."""
+
+    timestamp: str
+    activity_type: str
+    before: str
+    after: str
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """``compare/{base}...{head}``: its files, and the merge base they are
+    the diff from."""
+
+    files: list[dict]
+    merge_base: str
+
+
+@dataclass(frozen=True)
+class BasePushReads:
+    """Reads ``base_push_carried_review`` needs, extending ``Reads``.
+
+    A failed or incomplete read raises.
+    """
+
+    carry: Reads
+    # Every base change on the pull request's timeline.
+    base_changes: Callable[[int], list[BaseChange]]
+    # The newest ``BRANCH_ACTIVITY_PAGE`` activities on ``ref`` (a branch
+    # name), newest first: one page of ``repos/{slug}/activity``.
+    branch_activity: Callable[[str], list[BranchActivity]]
+    # ``compare/{base}...{head}`` (a sha or a branch name for ``base``), or
+    # None when GitHub has no such comparison.
+    compare: Callable[[str, str], Comparison | None]
+    # ``(blob oid, mode)`` of each of ``paths`` in commit ``sha``; raises when
+    # one is missing.
+    tree_entries: Callable[[str, list[str]], dict[str, tuple[str, int]]]
+
+
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+_NO_SHA = "0" * 40
+
+
+def _base_tips_at(
+    activity: list[BranchActivity], start: float, end: float
+) -> list[str] | None:
+    """Every tip of the base a review may have read between ``start`` and
+    ``end`` (epoch seconds).
+
+    ``activity`` is the newest page, newest first. The tip before the window,
+    and the tips before and after each push inside it (GitHub does not say
+    which one the review read). Without an entry before the window, the
+    oldest entry in it must be the branch's creation: otherwise the tip
+    before it is unknown. None then, on a deletion in the window, on anything
+    that is not a commit, or on more than ``MAX_BASE_TIPS``.
+    """
+    before: BranchActivity | None = None
+    window: list[BranchActivity] = []
+    for a in activity:
+        at = _iso_epoch(a.timestamp)
+        if at is None:
+            return None
+        if at < start:
+            if before is None or a.timestamp > before.timestamp:
+                before = a
+        elif at <= end:
+            window.append(a)
+    shas: list[str] = []
+    if before is not None:
+        if before.activity_type != "branch_deletion":
+            shas.append(before.after)
+    else:
+        # No entry before the window: only the branch's own creation in it
+        # says there was no tip before; anything else leaves that tip unread.
+        oldest = min(window, key=lambda a: a.timestamp) if window else None
+        if (
+            oldest is None
+            or oldest.activity_type != "branch_creation"
+            or len(activity) >= BRANCH_ACTIVITY_PAGE
+        ):
+            return None
+    for a in window:
+        if a.activity_type == "branch_deletion":
+            return None
+        if a.activity_type != "branch_creation":
+            shas.append(a.before)
+        shas.append(a.after)
+    shas = [t.lower() for t in shas]
+    if not shas or any(not _SHA.match(t) or t == _NO_SHA for t in shas):
+        return None
+    shas = list(dict.fromkeys(shas))
+    return shas if len(shas) <= MAX_BASE_TIPS else None
+
+
+def _sides(files: list[dict]) -> tuple[list[str], list[str]] | None:
+    """The paths a diff's files have on its base side and on its head side
+    (an added file has none on the base side, a removed one none on the head
+    side); None when the diff is larger than ``MAX_PROVEN_FILES`` or a file
+    has a status this does not know."""
+    if len(files) > MAX_PROVEN_FILES:
+        return None
+    base: list[str] = []
+    head: list[str] = []
+    for f in files:
+        name = f.get("filename")
+        prev = f.get("previous_filename") or name
+        status = f.get("status")
+        if not isinstance(name, str) or not isinstance(prev, str):
+            return None
+        if status == "added":
+            head.append(name)
+        elif status == "removed":
+            base.append(name)
+        elif status in ("modified", "changed", "renamed", "copied"):
+            base.append(prev)
+            head.append(name)
+        else:
+            return None
+    return sorted(set(base)), sorted(set(head))
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def base_push_carried_review(
+    reads: BasePushReads,
+    *,
+    number: int,
+    head: str,
+    opened_at: str,
+    required: list[str],
+    signals: list[Signal],
+    base_ref: str | None,
+    head_ref: str | None = None,
+) -> Carried | None:
+    """The clean review of an earlier head, carried over force-pushes of the
+    base, when the pull request's own diff is proven unchanged; or None.
+
+    ``signals`` are the head's runs since the pull request was opened;
+    ``base_ref`` and ``head_ref`` are its diff base and head branch. All of
+    these must hold, on top of ``_last_clean_review``'s spotless history:
+
+    * Bugbot's runs on the head are finished skips, all since it was opened;
+    * the reviewed head X was this pull request's own: pushed as the tip of
+      its head branch (the branch's activity log), every Bugbot run on it
+      naming this pull request, and reviewed after it was opened;
+    * the window the review may have read the base in opens when X was first
+      pushed to the head branch (no review of X can read the base before X
+      exists; that push must come before the review started, and the head
+      branch's page must reach back to it), and closes when the review
+      finished. No retarget since X was pushed, and every base change since
+      the review started is a force-push of the base after it finished;
+    * the base's tips the review may have read are read from the branch's own
+      activity log, not guessed: an ordinary push to the base leaves no event
+      on the pull request (``_base_tips_at``);
+    * for every such tip B, ``compare(B...X)`` and ``compare(base...head)``
+      list the same files with the same patches (``patches_equivalent``), and
+      every one of those files has the same blob and mode on the base side
+      (the two merge bases) and on the head side (X and the head). A patch
+      alone does not say where in the file it applies, nor a mode change.
+
+    So each file the pull request changes is byte for byte what it was when
+    Bugbot reviewed the change clean, before and after it. What changed is
+    the rest of the base, which its own pull request reviews. Anything
+    unreadable raises; the caller treats that as no carry.
+    """
+    if CARRIED_REVIEWER not in required or not base_ref or not head_ref:
+        return None
+    if not skipped_only(signals):
+        return None
+    reviewer = REVIEWERS[CARRIED_REVIEWER]
+    mine = [s for s in signals if is_reviewer_run(s, reviewer)]
+    if any(not s.started_at or str(s.started_at) < opened_at for s in mine):
+        return None
+    skipped_at = min(str(s.started_at) for s in mine)
+    changes = reads.base_changes(number)
+    # Every change since the review must be a force-push of the base, so the
+    # last one is: anything else is no carry before any history is read.
+    if not changes or changes[-1].event != "base_ref_force_pushed":
+        return None
+    found = _last_clean_review(
+        reads.carry, number=number, head=head, skipped_at=skipped_at
+    )
+    if found is None:
+        return None
+    sha, reviews = found
+    if any(not s.started_at or str(s.started_at) < opened_at for s in reviews):
+        return None
+    # A review that names no pull request may be another one's (closing a
+    # pull request empties the association): X must be this one's.
+    runs = reads.carry.run_pulls(sha)
+    if not runs or any(number not in p for p in runs):
+        return None
+    head_activity = reads.branch_activity(head_ref)
+    if len(head_activity) >= BRANCH_ACTIVITY_PAGE:
+        return None  # X's first push may be past the page
+    pushes = [a.timestamp for a in head_activity if a.after.lower() == sha]
+    if not pushes:
+        return None
+    first = min(str(s.started_at) for s in reviews)
+    last = max(str(s.completed_at) for s in reviews)
+    begun, end, pushed = _iso_epoch(first), _iso_epoch(last), _iso_epoch(min(pushes))
+    if begun is None or end is None or pushed is None or pushed > begun:
+        return None  # X arrived after its review began: not this one's
+    # The review read the base no earlier than X's first push, and a retarget
+    # since then leaves which base it compared against unknown.
+    start = pushed
+    retarget_from = _iso(pushed)
+    if any(
+        c.event != "base_ref_force_pushed" and c.created_at >= retarget_from
+        for c in changes
+    ):
+        return None
+    since = [c for c in changes if c.created_at >= first]
+    if not since or any(c.created_at <= last for c in since):
+        return None  # None since is carried_review's case; during it, unknown
+    tips = _base_tips_at(reads.branch_activity(base_ref), start, end)
+    if tips is None:
+        return None
+    now = reads.compare(base_ref, head.lower())
+    sides = _sides(now.files) if now is not None else None
+    if now is None or sides is None or not _SHA.match(now.merge_base):
+        return None
+    reviewed_bases: list[str] = []
+    for tip in tips:
+        reviewed = reads.compare(tip, sha)
+        if reviewed is None or not _SHA.match(reviewed.merge_base):
+            return None
+        same, _ = patches_equivalent(reviewed.files, now.files, allow_subset=False)
+        if not same:
+            return None
+        reviewed_bases.append(reviewed.merge_base)
+    # The same files and patches; now the same files, byte for byte and mode
+    # for mode, on each side.
+    base_paths, head_paths = sides
+    if reads.tree_entries(sha, head_paths) != reads.tree_entries(
+        head.lower(), head_paths
+    ):
+        return None
+    base_now = reads.tree_entries(now.merge_base, base_paths)
+    for base in dict.fromkeys(reviewed_bases):
+        if reads.tree_entries(base, base_paths) != base_now:
+            return None
+    clean = max(reviews, key=lambda s: str(s.completed_at))
+    # It stands in from the later of the skip and the last base change, so
+    # every reader that counts runs from the base's last change counts it.
+    at = max(skipped_at, max(c.created_at for c in since))
+    return Carried(
+        signal=Signal(
+            app_slug=reviewer.app_slug,
+            name=reviewer.check_name,
+            conclusion=SUCCESS,
+            started_at=at,
+            completed_at=max(at, str(clean.completed_at)),
+            app_id=clean.app_id,
+            summary=(
+                f"Carried from {sha[:12]} over a force-push of the base: every "
+                "file the pull request changes is byte for byte what Bugbot "
+                "reviewed, before and after.\n"
+                "**Final Result:** Bugbot completed review - no issues found.\n"
+            ),
+        ),
+        from_head=sha,
+        over_base_push=True,
     )
 
 

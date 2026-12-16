@@ -35,7 +35,8 @@ def _no_carry_reads_from_github(request, mocker):
     if request.module.__name__.rsplit(".", 1)[-1] in _REAL_LOOKUPS:
         return
 
-    def unavailable(slug):
+    def unavailable(slug, *shared):
         raise github.GitHubError("carry reads are not available in this test")
 
     mocker.patch.object(github, "carry_reads", side_effect=unavailable)
+    mocker.patch.object(github, "base_push_reads", side_effect=unavailable)

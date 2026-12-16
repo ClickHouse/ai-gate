@@ -1383,15 +1383,17 @@ def evaluate(
         # Shadow: measure when a post-retarget skip would carry via
         # diff-invariant patch equivalence across a parent merge.
         _shadow_retarget_carry(slug, pull, required, signals, opened_at)
-    if carried is not None and decision.outcome == SUCCESS:
-        decision = dataclasses.replace(
-            decision,
-            summary=(
-                f"{decision.summary}\n\nBugbot skipped this commit as unchanged "
-                f"since its clean review of {carried.from_head[:12]}, which it "
-                "carries."
-            ),
+    carried_note = ""
+    if carried is not None:
+        carried_note = (
+            f"Bugbot skipped this commit as unchanged since its clean review "
+            f"of {carried.from_head[:12]}, which it carries."
         )
+        if carried.over_base_push:
+            carried_note += (
+                " The base was force-pushed since that review; the pull "
+                "request's diff is still the one reviewed, patch for patch."
+            )
     # Findings are review threads, and only a reviewer that posts threads has
     # them. When every required reviewer is conclusion-only, no thread is a
     # finding: its verdict is its check, cleared by a re-review or a human.
@@ -1414,6 +1416,12 @@ def evaluate(
             return _failed(
                 f"could not check that the AI review is for this pull request — {exc}"
             )
+    if carried_note and decision.outcome == SUCCESS:
+        # After ``_tied_to_this_pull``, which decides again (and words the
+        # verdict afresh) when the base changed since the pull request opened.
+        decision = dataclasses.replace(
+            decision, summary=f"{decision.summary}\n\n{carried_note}"
+        )
     judged = judge_reported_findings(
         slug,
         pull,
@@ -1524,13 +1532,19 @@ def _carry(
     current: list[Signal],
     opened_at: str,
 ) -> carry.Carried | None:
-    """``carry.carried_review`` with the gate's own reads; None on a failed read
-    (the gate then waits for a review, as it would without a carry)."""
+    """``carry.carried_review`` with the gate's own reads, then
+    ``carry.base_push_carried_review`` for a base force-pushed since the
+    review; None on a failed read (the gate then waits for a review, as it
+    would without a carry)."""
     if not carry.skipped_only(current):
         return None
     try:
-        return carry.carried_review(
-            github.carry_reads(slug),
+        reads = carry.remembered(github.carry_reads(slug))
+    except github.GitHubError:
+        return None
+    try:
+        carried = carry.carried_review(
+            reads,
             number=pull.number,
             head=pull.head_sha,
             opened_at=opened_at,
@@ -1538,6 +1552,35 @@ def _carry(
             signals=current,
         )
     except github.GitHubError:
+        carried = None
+    if carried is not None:
+        return carried
+    try:
+        return carry.base_push_carried_review(
+            github.base_push_reads(slug, reads),
+            number=pull.number,
+            head=pull.head_sha,
+            opened_at=opened_at,
+            required=required,
+            signals=current,
+            base_ref=pull.diff_base_ref,
+            head_ref=pull.head_ref,
+        )
+    except Exception as exc:
+        # Not only a failed read: a bug in this newer carry must cost a carry,
+        # never the gate run. It is logged so it does not pass unseen.
+        print(
+            json.dumps(
+                {
+                    "event": "base-push-carry-error",
+                    "repo": slug,
+                    "pr": pull.number,
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
         return None
 
 
