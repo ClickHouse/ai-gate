@@ -83,6 +83,10 @@ class Decision:
     # this verdict was reached. None when that was not counted. A human
     # approval that overrides them names this count.
     findings_outstanding: int | None = None
+    # True when ``require_human`` withheld a green AI review because a changed
+    # path is CODEOWNERS-covered. Upstream evidence and the approver's own
+    # APPROVE must not clear it; a person's approval clears the gate check.
+    codeowners_hold: bool = False
 
     def __post_init__(self) -> None:
         if self.retryable is None:

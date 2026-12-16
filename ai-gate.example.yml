@@ -52,3 +52,16 @@
 # approver:
 #   forks: never
 #   risk: block
+
+# --- CODEOWNERS-covered changes ---------------------------------------------
+# Omit this whole key (the default) and a clean AI review still goes green
+# even when the pull request edits a path CODEOWNERS assigns to someone.
+# `require_human` keeps the gate red in that case until a person who is not
+# the author, and who has write access, approves the current head commit.
+# The gate still runs and posts that verdict. It does not look up team
+# membership: `@your-org/engineering` covers the path, and an unreadable team
+# does not fail the check. GitHub's own code-owner review is separate.
+# Unquoted `off` is a YAML boolean; both that and "off" mean the default.
+#
+# codeowners:
+#   mode: require_human

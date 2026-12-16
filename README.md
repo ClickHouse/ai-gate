@@ -67,6 +67,15 @@ and `risk: block` keeps a person on every pull request a reviewer rates
 High/Critical risk, even a maintainer's or a code owner's own
 (`approver.blocking_risk_unless`).
 
+`codeowners.mode: require_human` is off unless you set it. When a pull request
+changes a path that base-branch `CODEOWNERS` assigns an owner, the gate still
+runs and posts its verdict, but the check stays red until someone with write
+access who is not the author approves that head commit. A team owner such as
+`@your-org/engineering` covers the path; membership is not looked up, so a
+token that cannot read organisation members does not fail the check, and
+GitHub's own code-owner requirement is unchanged. Omit the key, or set
+`mode: off`, to leave this off. See [`ai-gate.example.yml`](ai-gate.example.yml).
+
 ## How it decides
 
 - Only the reviewer's own GitHub App check counts, never a check name alone.

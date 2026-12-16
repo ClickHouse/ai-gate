@@ -42,7 +42,12 @@ from .gate import (
     is_reviewer_run,
     unknown_result_lines,
 )
-from .gateconfig import GATE_CONFIG_PATH, load_gate_config
+from .gateconfig import (
+    CODEOWNERS_REQUIRE_HUMAN,
+    GATE_CONFIG_PATH,
+    codeowners_mode,
+    load_gate_config,
+)
 from .ledger import dispose
 from .policy import GatePolicy, PolicyError
 from .render import safe_inline
@@ -1499,7 +1504,150 @@ def evaluate(
             decision = dataclasses.replace(
                 decision, accepted_by=before_policy.accepted_by
             )
+    # Opt-in: a CODEOWNERS-covered change is not green on the AI review alone.
+    # The gate (``human_fallback``) goes green when a qualifying person already
+    # approved this head, including a non-clean review turned green above
+    # (``via_human_fallback``). The approver calls with ``human_fallback``
+    # false and must not turn that one approval into its own APPROVE, so a
+    # covered path stays withheld. Policy failures stay failures.
+    if decision.outcome == SUCCESS and not decision.via_human_fallback:
+        held = _with_codeowners(
+            slug, pull, gate_text, decision, human_fallback=human_fallback
+        )
+        if held is not None:
+            decision = held
     return decision
+
+
+# How many covered paths the withhold names. The rest are counted.
+_COVERED_SHOWN = 20
+
+
+def _with_codeowners(
+    slug: str,
+    pull: github.PullRef,
+    gate_text: str | _Unread | None,
+    decision: Decision,
+    *,
+    human_fallback: bool,
+) -> Decision | None:
+    """The codeowners withhold, or ``None`` when ``decision`` stands.
+
+    ``codeowners.mode: require_human`` keeps a green verdict red when a changed
+    path has a CODEOWNERS owner. Team membership is not resolved: the token
+    often cannot read organisation members (GitHub answers 404), and failing
+    closed on that would leave a team-owned path red after a person had
+    approved it. Coverage is the CODEOWNERS text.
+
+    With ``human_fallback`` (the gate), a qualifying approval is enough on its
+    own, so CODEOWNERS is not read once one is on the head — an unreadable
+    file cannot turn that approval red. Without it (the approver), a covered
+    path is always withheld: the approver must not submit its own APPROVE on
+    top of the person's.
+
+    ``None`` means the caller keeps ``decision`` (mode off, nothing covered, or,
+    for the gate, a person already approved). A returned decision replaces it.
+    """
+    if isinstance(gate_text, _Unread):
+        # evaluate() has already resolved the file; this is a guard.
+        return _failed("could not read the gate configuration — it was not loaded")
+    try:
+        mode = codeowners_mode(gate_text)
+    except ConfigError as exc:
+        return _failed(f"configuration error — {exc}")
+    if mode != CODEOWNERS_REQUIRE_HUMAN:
+        return None
+    approvers: list[str] | None = None
+    approval_error: github.GitHubError | None = None
+    if human_fallback:
+        try:
+            approvers = _human_fallback_approvers(slug, pull)
+        except github.GitHubError as exc:
+            approval_error = exc
+        else:
+            if approvers:
+                return None
+    try:
+        paths = github.changed_paths(slug, pull.number)
+    except github.GitHubRefusalError as exc:
+        # The 3000-file cap does not shrink on a retry, and the approver would
+        # otherwise treat this as a failed read (retry, then the dead-letter
+        # queue) and tell the author to re-run. A person approving is what
+        # changes the verdict.
+        return _failed(
+            f"could not read the changed files — {exc}",
+            "GitHub will not return the full file list, so this check cannot "
+            "see every covered path, and a re-run reads the same list. Ask "
+            "someone with write access who is not the author to approve this "
+            "commit.",
+            rerun_helps=False,
+        )
+    except github.GitHubError as exc:
+        return _failed(f"could not read the changed files — {exc}")
+    try:
+        text = github.read_codeowners(slug, pull.base_ref)
+    except github.GitHubError as exc:
+        return _failed(f"could not read CODEOWNERS — {exc}")
+    rules = codeowners.parse(text or "")
+    covered = codeowners.covered_paths(rules, paths)
+    if not covered:
+        return None
+    if approval_error is not None:
+        return _failed(f"could not read approving reviews — {approval_error}")
+    return _codeowners_hold(decision, rules, covered)
+
+
+def _codeowners_hold(
+    decision: Decision, rules: list[codeowners.Rule], covered: tuple[str, ...]
+) -> Decision:
+    """A red verdict the run does not poll for.
+
+    Waiting here would re-evaluate every covered pull request until the
+    workflow's timeout. A same-repository approval is picked up when the
+    approver App re-runs the job; a fork needs a manual re-run. The gate
+    check itself goes green on that later run, because a qualifying approval
+    clears the withhold.
+    """
+    lines = [
+        "The AI review gate would be green. This pull request changes files "
+        "CODEOWNERS assigns an owner, so this check stays red until a person "
+        "approves this commit. This run does not wait for that approval.",
+        "",
+        "Covered files:",
+    ]
+    for path in covered[:_COVERED_SHOWN]:
+        owners = ", ".join(codeowners.owners_for_path(rules, path))
+        lines.append(f"- {safe_inline(path)} — {safe_inline(owners)}")
+    rest = len(covered) - min(len(covered), _COVERED_SHOWN)
+    if rest:
+        lines.append(f"- and {rest} more")
+    lines += [
+        "",
+        "Team owners are not looked up. The gate's token often cannot read "
+        "organisation members, so an unreadable team does not fail this check "
+        "and a person does not have to be proved a member of it. An approval "
+        "of this commit from someone with write access who is not the author "
+        "turns the gate green. GitHub's own code owner review is unchanged.",
+        "",
+        decision.summary,
+        "",
+        "**What to do:**",
+        "- Ask a code owner, or anyone else with write access who is not the "
+        "author, to approve this commit. A new push needs a new approval.",
+        "- On a pull request from this repository, the approver App re-runs "
+        "the job after that approval, where it has Actions: write. A pull "
+        "request from a fork needs someone to re-run the job.",
+    ]
+    return Decision(
+        outcome=FAILURE,
+        title="Code owner review required",
+        summary="\n".join(lines),
+        retryable=False,
+        codeowners_hold=True,
+        findings_on_head=decision.findings_on_head,
+        accepted_by=decision.accepted_by,
+        findings_outstanding=decision.findings_outstanding,
+    )
 
 
 # Result lines already reported by this process (one gate run reads a commit

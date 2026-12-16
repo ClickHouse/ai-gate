@@ -2337,3 +2337,375 @@ def test_pull_identity_prefers_live_merge_base_over_stale_base_sha(mocker):
     assert ident["diff_base_sha"] == stale_base
     # Unchanged merge-base passes _still_the_same even when pull.base.sha differs.
     assert cli._still_the_same("o/r", pull, ident) is None
+
+
+# --- codeowners: require_human (opt-in; default off) ---------------------------
+
+_CODEOWNERS_ON = "codeowners:\n  mode: require_human\n"
+_TEAM_OWNED = "/db/migrations/ @runreveal/engineering\n"
+
+
+def _clean_signals(mocker):
+    mocker.patch.object(github, "signals_for", return_value=_bugbot(SUCCESS))
+
+
+def test_codeowners_mode_off_stays_green_without_reading_codeowners(mocker):
+    # Default: a clean AI review is green, and CODEOWNERS is not consulted
+    # just to decide that.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=None)
+    _clean_signals(mocker)
+    mocker.patch.object(
+        github, "read_codeowners", side_effect=AssertionError("codeowners read")
+    )
+    mocker.patch.object(github, "changed_paths", side_effect=AssertionError("paths"))
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[4] == "success"
+
+
+def test_require_human_withholds_green_on_a_team_owned_path(mocker):
+    # The gate still posts its verdict, but not as a green approval, and it
+    # does not need to resolve the team to know the path is covered.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=_TEAM_OWNED)
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    teams = mocker.patch.object(
+        github, "team_members", side_effect=AssertionError("team lookup")
+    )
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[3] == "completed"
+    assert post.call_args.args[4] == "failure"
+    assert post.call_args.args[5] == "Code owner review required"
+    summary = post.call_args.args[6]
+    assert "db/migrations/001.sql" in summary
+    assert "@runreveal/engineering" in summary
+    assert "write access" in summary
+    assert "Code owner review required" in _gate_comment()
+    teams.assert_not_called()
+
+
+def test_require_human_withholds_a_root_path_owned_only_by_double_star(mocker):
+    # ``**/logs/`` is the only rule. Compiling ``**/`` as ``.*/`` misses
+    # ``logs/foo``, covered_paths stays empty, and a clean review stays green.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value="**/logs/ @org/eng\n")
+    mocker.patch.object(github, "changed_paths", return_value=["logs/foo"])
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[4] == "failure"
+    assert post.call_args.args[5] == "Code owner review required"
+    assert "logs/foo" in post.call_args.args[6]
+
+
+def test_a_truncated_file_list_is_not_a_retry(mocker):
+    # Past GitHub's file-list cap the answer does not change on a re-run.
+    # A retry would land in the approver's dead-letter queue and the
+    # message would tell the author to re-run.
+    _patch_event(mocker)
+    _clean_signals(mocker)
+    mocker.patch.object(
+        github,
+        "changed_paths",
+        side_effect=github.GitHubRefusalError("3000+ files, failing closed"),
+    )
+    pull = github.PullRef(1, "abc", "main", OPENED)
+    decision = cli.evaluate("o/r", pull, "cursor[bot]", gate_text=_CODEOWNERS_ON)
+    assert decision.outcome == FAILURE
+    assert decision.transient is False
+    assert decision.rerun_helps is False
+    assert decision.codeowners_hold is False
+    assert "write access" in decision.summary
+    assert "re-run" in decision.summary.lower()
+
+
+def test_require_human_does_not_withhold_for_a_gitlab_section_default(mocker):
+    # ``[Documentation] @docs-team`` is not a GitHub section. The ownerless
+    # ``*.md`` is the last match, so README.md is not covered.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(
+        github,
+        "read_codeowners",
+        return_value="[Documentation] @docs-team\n*.md\n",
+    )
+    mocker.patch.object(github, "changed_paths", return_value=["README.md"])
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[4] == "success"
+
+
+def test_require_human_withholds_a_path_whose_only_rule_escapes_a_space(mocker):
+    # ``docs/My\ File.md`` is the only rule. Splitting on that space drops the
+    # pattern, covered_paths stays empty, and a clean review stays green.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(
+        github, "read_codeowners", return_value="docs/My\\ File.md @alice\n"
+    )
+    mocker.patch.object(github, "changed_paths", return_value=["docs/My File.md"])
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[4] == "failure"
+    assert post.call_args.args[5] == "Code owner review required"
+    assert "docs/My File.md" in post.call_args.args[6]
+
+
+def test_the_codeowners_withhold_is_not_retryable(mocker):
+    # Polling would re-evaluate every covered pull request until the
+    # workflow times out. The run goes red now. A later approval turns the
+    # gate green when the job runs again (the approver App re-runs a
+    # same-repo pull request; a fork needs a manual re-run).
+    _patch_event(mocker)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=_TEAM_OWNED)
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    pull = github.PullRef(1, "abc", "main", OPENED)
+    decision = cli.evaluate("o/r", pull, "cursor[bot]", gate_text=_CODEOWNERS_ON)
+    assert decision.outcome == FAILURE
+    assert decision.retryable is False
+    assert decision.codeowners_hold is True
+    assert decision.title == "Code owner review required"
+
+
+def test_require_human_stays_green_when_no_changed_path_is_owned(mocker):
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=_TEAM_OWNED)
+    mocker.patch.object(github, "changed_paths", return_value=["README.md"])
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[4] == "success"
+
+
+def test_require_human_stays_green_when_the_repo_has_no_codeowners_file(mocker):
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=None)
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[4] == "success"
+
+
+def test_an_ownerless_later_rule_does_not_withhold(mocker):
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(
+        github,
+        "read_codeowners",
+        return_value="* @runreveal/engineering\ndocs/guide.md\n",
+    )
+    mocker.patch.object(github, "changed_paths", return_value=["docs/guide.md"])
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[4] == "success"
+
+
+def test_a_write_approval_on_the_head_greens_a_covered_change(mocker):
+    # Any non-author with write access, not a proven team member. The team
+    # is never resolved.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    owners = mocker.patch.object(
+        github, "read_codeowners", side_effect=AssertionError("codeowners read")
+    )
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    teams = mocker.patch.object(
+        github, "team_members", side_effect=AssertionError("team lookup")
+    )
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[4] == "success"
+    assert post.call_args.args[5] == "AI review passed"
+    owners.assert_not_called()
+    teams.assert_not_called()
+
+
+def test_a_human_approval_greens_a_covered_change_when_the_ai_review_is_red(mocker):
+    # Hard constraint: a qualifying approval of this head greens the gate
+    # whatever else is true, including an unread CODEOWNERS file.
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot(FAILURE))
+    mocker.patch.object(
+        github, "read_codeowners", side_effect=AssertionError("codeowners read")
+    )
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 0
+    assert post.call_args.args[5] == "Human approval in place of AI review"
+
+
+def test_the_authors_approval_does_not_clear_a_covered_change(mocker):
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=_TEAM_OWNED)
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("author")])
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[5] == "Code owner review required"
+
+
+def test_a_stale_or_unprivileged_approval_does_not_clear_a_covered_change(
+    mocker,
+):
+    post = _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=_TEAM_OWNED)
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    mocker.patch.object(
+        github, "pull_reviews", return_value=[_approval("reviewer", sha="old")]
+    )
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[4] == "failure"
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    mocker.patch.object(github, "repo_role", return_value="read")
+    assert cli.main(["gate"]) == 1
+    mocker.patch.object(
+        github, "pull_reviews", return_value=[_approval("reviewer", kind="Bot")]
+    )
+    mocker.patch.object(github, "repo_role", return_value="write")
+    assert cli.main(["gate"]) == 1
+
+
+def test_an_unreadable_codeowners_file_fails_closed_without_a_human(mocker):
+    _patch_event(mocker)
+    mocker.patch.object(github, "read_config_text", return_value=_CODEOWNERS_ON)
+    _clean_signals(mocker)
+    mocker.patch.object(
+        github, "read_codeowners", side_effect=github.GitHubError("boom")
+    )
+    mocker.patch.object(github, "changed_paths", return_value=["a.py"])
+    assert cli.main(["gate"]) == 1
+    assert "could not read CODEOWNERS" in _gate_comment()
+
+
+def _author_only_threads() -> dict:
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "author": {"login": "author"},
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False},
+                        "nodes": [],
+                    },
+                }
+            }
+        }
+    }
+
+
+def test_require_human_withholds_a_covered_doc_a_policy_would_pass(mocker):
+    # policy: {} does not demand a person for a markdown file. The codeowners
+    # option still does, when that file has an owner.
+    post = _patch_event(mocker)
+    mocker.patch.object(
+        github,
+        "read_config_text",
+        return_value="codeowners:\n  mode: require_human\npolicy: {}\n",
+    )
+    mocker.patch.object(github, "review_threads", return_value=_author_only_threads())
+    _clean_signals(mocker)
+    mocker.patch.object(
+        github, "read_codeowners", return_value="docs/ @runreveal/engineering\n"
+    )
+    mocker.patch.object(github, "changed_paths", return_value=["docs/guide.md"])
+    assert cli.main(["gate"]) == 1
+    assert post.call_args.args[5] == "Code owner review required"
+
+
+def test_codeowners_mode_does_not_skip_a_named_policy_reviewer(mocker):
+    # A write approval that is not the named reviewer still leaves the
+    # policy red. Codeowners mode must not turn that green.
+    _patch_event(mocker)
+    mocker.patch.object(
+        github,
+        "read_config_text",
+        return_value=(
+            "codeowners:\n  mode: require_human\n"
+            "policy:\n"
+            "  escalation_paths:\n"
+            "    - paths: ['src/payments/**']\n"
+            "      reviewers: '@example-org/payments-owners'\n"
+        ),
+    )
+    mocker.patch.object(github, "review_threads", return_value=_author_only_threads())
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value="* @example-org/eng\n")
+    mocker.patch.object(
+        github, "changed_paths", return_value=["src/payments/charge.py"]
+    )
+    mocker.patch.object(github, "team_members", return_value=frozenset({"dave"}))
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 1
+    assert "@example-org/payments-owners" in _gate_comment()
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("dave")])
+    assert cli.main(["gate"]) == 0
+
+
+def test_require_human_withholds_for_the_approver_when_nobody_has_approved(mocker):
+    # The approver calls evaluate(human_fallback=False). A covered change
+    # with no human approval must not come back green, or the bot would
+    # approve it.
+    _patch_event(mocker)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=_TEAM_OWNED)
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    pull = github.PullRef(1, "abc", "main", OPENED)
+    decision = cli.evaluate(
+        "o/r",
+        pull,
+        "cursor[bot]",
+        human_fallback=False,
+        gate_text=_CODEOWNERS_ON,
+    )
+    assert decision.outcome == FAILURE
+    assert decision.title == "Code owner review required"
+
+
+def test_a_human_approval_does_not_green_evaluate_with_the_fallback_off(mocker):
+    # The approver calls evaluate(human_fallback=False). A qualifying
+    # approval must not clear the withhold: the bot would turn that one
+    # approval into a second APPROVE. The gate itself still goes green;
+    # that is test_a_write_approval_on_the_head_greens_a_covered_change.
+    _patch_event(mocker)
+    _clean_signals(mocker)
+    mocker.patch.object(github, "read_codeowners", return_value=_TEAM_OWNED)
+    mocker.patch.object(github, "changed_paths", return_value=["db/migrations/001.sql"])
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    pull = github.PullRef(1, "abc", "main", OPENED)
+    decision = cli.evaluate(
+        "o/r",
+        pull,
+        "cursor[bot]",
+        human_fallback=False,
+        gate_text=_CODEOWNERS_ON,
+    )
+    assert decision.outcome == FAILURE
+    assert decision.title == "Code owner review required"
+    assert decision.codeowners_hold is True
+
+
+def test_codeowners_mode_does_not_green_a_red_review_when_fallback_is_off(mocker):
+    _patch_event(mocker)
+    mocker.patch.object(github, "signals_for", return_value=_bugbot(FAILURE))
+    mocker.patch.object(
+        github, "read_codeowners", side_effect=AssertionError("codeowners read")
+    )
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    pull = github.PullRef(1, "abc", "main", OPENED)
+    decision = cli.evaluate(
+        "o/r",
+        pull,
+        "cursor[bot]",
+        human_fallback=False,
+        gate_text=_CODEOWNERS_ON,
+    )
+    assert decision.outcome == FAILURE
+    assert decision.title == "AI review not clean"

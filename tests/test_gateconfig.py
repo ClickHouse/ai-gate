@@ -110,3 +110,57 @@ def test_a_malformed_approver_section_fails_closed(section: str) -> None:
         approver_fork_mode(section)
     with pytest.raises(ConfigError):
         approver_risk_mode(section)
+
+
+def test_codeowners_mode_defaults_to_off() -> None:
+    from aigate.gateconfig import codeowners_mode
+
+    assert codeowners_mode(None) == "off"
+    reviewers, policy = load_gate_config(None)
+    assert reviewers == ["bugbot"] and policy is None
+    assert codeowners_mode("reviewers: [bugbot]\n") == "off"
+    # The new key must not turn the simple gate into a policy.
+    reviewers, policy = load_gate_config("reviewers: [bugbot]\n")
+    assert reviewers == ["bugbot"] and policy is None
+
+
+def test_codeowners_require_human_is_opt_in_and_not_a_policy() -> None:
+    from aigate.gateconfig import codeowners_mode
+
+    text = "codeowners:\n  mode: require_human\n"
+    reviewers, policy = load_gate_config(text)
+    assert reviewers == ["bugbot"] and policy is None
+    assert codeowners_mode(text) == "require_human"
+
+
+def test_codeowners_off_is_explicit() -> None:
+    from aigate.gateconfig import codeowners_mode
+
+    text = "reviewers: [bugbot]\ncodeowners:\n  mode: off\n"
+    reviewers, policy = load_gate_config(text)
+    assert reviewers == ["bugbot"] and policy is None
+    # Unquoted `off` is a YAML boolean. Quoted "off" is the string. Both count.
+    assert codeowners_mode(text) == "off"
+    quoted = 'codeowners:\n  mode: "off"\n'
+    assert codeowners_mode(quoted) == "off"
+    load_gate_config(quoted)
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "codeowners:\n",
+        "codeowners: {}\n",
+        "codeowners: require_human\n",
+        "codeowners:\n  mode: always\n",
+        "codeowners:\n  mode: require_human\n  teams: fail\n",
+        "codeowners:\n  when: covered\n",
+    ],
+)
+def test_a_malformed_codeowners_section_fails_closed(section: str) -> None:
+    from aigate.gateconfig import codeowners_mode
+
+    with pytest.raises(ConfigError):
+        load_gate_config(section)
+    with pytest.raises(ConfigError):
+        codeowners_mode(section)
