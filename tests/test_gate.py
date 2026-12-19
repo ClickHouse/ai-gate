@@ -9,6 +9,7 @@ from aigate.gate import (
     Signal,
     all_required_green,
     decide,
+    is_clean,
 )
 from aigate.reviewers import REVIEWERS, Reviewer
 
@@ -24,6 +25,22 @@ def bugbot(
     at: str | None = "2026-10-16T00:00:00Z",
 ) -> Signal:
     return Signal(app_slug=slug, name=name, conclusion=conclusion, completed_at=at)
+
+
+def test_success_that_failed_to_post_is_not_a_clean_pass():
+    summary = "**Final Result:** Bugbot completed review but failed to post 1 issue.\n"
+    run = Signal(
+        app_slug=BUGBOT,
+        name=BUGBOT_NAME,
+        conclusion=SUCCESS,
+        summary=summary,
+        completed_at="2026-12-18T16:00:33Z",
+    )
+    assert not is_clean(run)
+    ok, waiting = all_required_green(["bugbot"], [run])
+    assert ok is False and waiting
+    decision = decide(["bugbot"], [run])
+    assert decision.outcome == FAILURE and decision.findings_only
 
 
 def test_clean_bugbot_success_passes():

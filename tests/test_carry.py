@@ -19,6 +19,7 @@ SKIPPED = (
 )
 CLEAN = "**Final Result:** Bugbot completed review - no issues found! ✅\n"
 FOUND = "**Final Result:** Bugbot completed review and found 1 potential issue.\n"
+UNPOSTED = "**Final Result:** Bugbot completed review but failed to post 1 issue.\n"
 
 
 def _run(conclusion, at, summary):
@@ -170,6 +171,19 @@ def test_a_review_from_before_the_base_last_changed_is_not_carried():
 )
 def test_only_a_finished_skip_on_the_head_is_carried_to(head_runs):
     assert _carry(Fake(), head_runs=head_runs) is None
+
+
+@pytest.mark.parametrize("conclusion", ["neutral", "failure", "success"])
+def test_an_unposted_run_is_not_a_skip_so_nothing_carries(conclusion):
+    # A stated unposted count reviewed this commit. It is not a skip, so an
+    # older clean review is not carried over it.
+    assert (
+        _carry(
+            Fake(),
+            head_runs=[_run(conclusion, "2026-12-03T10:00:00Z", UNPOSTED)],
+        )
+        is None
+    )
 
 
 def test_only_bugbots_skip_is_answered():

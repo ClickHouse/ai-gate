@@ -147,6 +147,8 @@ FIX_FINDINGS_STEP = (
 #     the last review.                                (one line, 2026-12-03)
 #   **Final Result:** Bugbot reused Local Bugbot review - no issues found! ✅
 #                                                     (2026-12-03)
+#   **Final Result:** Bugbot completed review but failed to post 1 issue.
+#                                                     (2026-12-18)
 # Anything else is not understood.
 _RESULT_LINE = re.compile(r"^[ \t]*\*\*(Final Result|Result):\*\*[ \t]*(.*?)[ \t]*$")
 _CARRIED = r"(?: [0-9]+ previously reported issues? remains? unresolved\.)?"
@@ -174,6 +176,14 @@ _SKIP_LINE = re.compile(
 _LOCAL_LINE = re.compile(
     r"Bugbot reused Local Bugbot review - no issues found(?:\.|! ✅)"
 )
+# The review finished and named how many issues it could not post (live
+# 2026-12-18, one issue; the plural is the same sentence). The check concludes
+# neutral and no thread is created. That is findings (``unposted``): a later
+# clean run of the same commit does not clear them (aigate.cli). A count of 0
+# is not this sentence. A clean line with this text added on stays unknown.
+_UNPOSTED_LINE = re.compile(
+    r"Bugbot completed review but failed to post ([1-9][0-9]*) issues?\."
+)
 # "a new commit was pushed to the PR": live 2026-12-01 (a push 15 s into the
 # review). Unknown, it poisoned that commit's history: a force-push back to it
 # stayed red after a clean re-run.
@@ -187,8 +197,9 @@ _CANCEL_LINE = re.compile(
 @dataclass(frozen=True)
 class BugbotResult:
     """What a Bugbot run's summary says: ``kind`` is ``found`` (``count`` new
-    findings), ``none`` (no new ones), ``cancelled``, ``skipped`` or ``local``
-    (no review, ``NO_REVIEW``) or ``unknown``."""
+    findings), ``unposted`` (``count`` findings it failed to post), ``none``
+    (no new ones), ``cancelled``, ``skipped`` or ``local`` (no review,
+    ``NO_REVIEW``) or ``unknown``."""
 
     kind: str
     count: int = 0
@@ -206,6 +217,8 @@ def bugbot_result(summary: str | None) -> BugbotResult:
     if label == "Final Result":
         if m := _FOUND_LINE.fullmatch(text):
             return BugbotResult("found", int(m.group(1)))
+        if m := _UNPOSTED_LINE.fullmatch(text):
+            return BugbotResult("unposted", int(m.group(1)))
         if _NONE_LINE.fullmatch(text):
             return BugbotResult("none")
         if _SKIP_LINE.fullmatch(text):
@@ -280,10 +293,32 @@ def is_local_reuse(signal: Signal) -> bool:
     )
 
 
+def failed_to_post(signal: Signal) -> bool:
+    """Whether Bugbot says it found issues and did not post them.
+
+    The sentence is a stated count with no thread. GitHub's conclusion does
+    not change that: a ``success`` that says this is not a clean pass, and a
+    later clean run of the same commit does not clear it.
+    """
+    return (
+        is_reviewer_run(signal, REVIEWERS["bugbot"])
+        and bool(signal.summary)
+        and bugbot_result(signal.summary).kind == "unposted"
+    )
+
+
 def is_clean(signal: Signal) -> bool:
     """Whether a reviewer's run is a clean pass: ``success``, or Bugbot
-    reposting a clean local review of this diff (``neutral`` on GitHub)."""
-    return signal.conclusion == SUCCESS or is_local_reuse(signal)
+    reposting a clean local review of this diff (``neutral`` on GitHub).
+
+    A ``success`` whose summary says Bugbot failed to post findings is not
+    clean. The review named issues and left no thread for them.
+    """
+    if is_local_reuse(signal):
+        return True
+    if signal.conclusion != SUCCESS:
+        return False
+    return not failed_to_post(signal)
 
 
 def is_reviewer_run(signal: Signal, reviewer: Reviewer) -> bool:
@@ -378,7 +413,9 @@ def decide(
         findings_on_head = findings_on_head or (
             rv.has_threads
             and any(
-                s.conclusion in ("neutral", "failure") and not is_clean(s) for s in mine
+                failed_to_post(s)
+                or (s.conclusion in ("neutral", "failure") and not is_clean(s))
+                for s in mine
             )
         )
         if any(s.conclusion == PENDING for s in mine):
@@ -393,12 +430,21 @@ def decide(
             )
         else:
             raw = latest.conclusion or "unknown"
-            meaning = _CONCLUSION_MEANING.get(raw, "did not give a clean pass")
-            found_issues = found_issues or raw == "neutral"
+            # A success that failed to post is findings, not "ask for a fresh
+            # review": a re-run of this commit does not clear a stated count.
+            unposted_run = failed_to_post(latest)
+            meaning = (
+                "completed its review but failed to post findings"
+                if unposted_run
+                else _CONCLUSION_MEANING.get(raw, "did not give a clean pass")
+            )
+            found_issues = found_issues or raw == "neutral" or unposted_run
             # Bugbot reports findings as ``neutral``, or as ``failure`` where it
             # is set to fail on unresolved findings.
             only_findings = (
-                only_findings and rv.has_threads and raw in ("neutral", "failure")
+                only_findings
+                and rv.has_threads
+                and (raw in ("neutral", "failure") or unposted_run)
             )
             failed.append(f"{rv.label} {meaning} (check concluded '{raw}').")
             failed_labels.append(rv.label)

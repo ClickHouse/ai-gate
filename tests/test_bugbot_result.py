@@ -77,6 +77,16 @@ LIVE = {
         "Request ID: redacted\n",
         BugbotResult("skipped"),
     ),
+    # LIVE 2026-12-18: langfuse/infrastructure#1906. The review finished
+    # (neutral) and the inline comment was never created.
+    "unposted one": (
+        "Bugbot Analysis Progress (2m 27s elapsed)\n\n"
+        "✅ Gathered PR context (4s)\n✅ Completed bug detection (2m 20s)\n"
+        "✅ Posted analysis results (3s)\n\n"
+        "**Final Result:** Bugbot completed review but failed to post 1 issue.\n\n"
+        "Request ID: redacted\n",
+        BugbotResult("unposted", 1),
+    ),
 }
 
 
@@ -112,6 +122,12 @@ def test_the_live_summaries_are_read(name):
         "since the last review. Found 1 potential issue.\n",
         "**Final Result:** Bugbot completed review - no issues found! ✅ Bugbot "
         "failed to post 2 issues.\n",
+        # A count of 0 is not the live sentence, and neither is a carried tail
+        # or the cancel label. Those stay unknown.
+        "**Final Result:** Bugbot completed review but failed to post 0 issues.\n",
+        "**Final Result:** Bugbot completed review but failed to post 1 issue. "
+        "1 previously reported issue remain unresolved.\n",
+        "**Result:** Bugbot completed review but failed to post 1 issue.\n",
         # Nothing at all.
         "",
         None,
@@ -119,6 +135,11 @@ def test_the_live_summaries_are_read(name):
 )
 def test_anything_else_is_not_understood(summary):
     assert bugbot_result(summary).kind == "unknown"
+
+
+def test_failed_to_post_reads_the_plural_count():
+    summary = "**Final Result:** Bugbot completed review but failed to post 2 issues.\n"
+    assert bugbot_result(summary) == BugbotResult("unposted", 2)
 
 
 def test_only_the_last_result_line_counts():

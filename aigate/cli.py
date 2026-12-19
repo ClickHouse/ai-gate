@@ -426,14 +426,17 @@ RUN_RETENTION_GUARD = RUN_RETENTION_CAP - 50
 class Reported:
     """What a reviewer's runs on one commit said they found.
 
-    ``count`` adds up the new findings the runs' summaries state. ``unknown``
-    is True when a red (``neutral``/``failure``) run's summary is in no known
-    wording. ``runs`` is how many runs of the reviewer the history holds.
+    ``count`` adds up the new findings the runs' summaries state, including
+    ones Bugbot failed to post. ``unposted`` is how many of those never became
+    a thread. ``unknown`` is True when a red (``neutral``/``failure``) run's
+    summary is in no known wording. ``runs`` is how many runs of the reviewer
+    the history holds.
     """
 
     count: int = 0
     unknown: bool = False
     runs: int = 0
+    unposted: int = 0
 
     @property
     def any(self) -> bool:
@@ -448,21 +451,31 @@ def _reported_findings(required: list[str], history: list[Signal]) -> Reported:
     """Read every run of a required reviewer on this commit, whenever it ran:
     before the pull request was opened or the base last changed, it reviewed
     the same code."""
-    count, unknown, runs = 0, False, 0
+    count, unknown, runs, unposted = 0, False, 0, 0
     for s in history:
         if not any(is_reviewer_run(s, reviewers.REVIEWERS[key]) for key in required):
             continue
         runs += 1
+        result = bugbot_result(s.summary)
+        # Count a failed post before the conclusion filter. Bugbot's usual
+        # conclusions for it are neutral and failure; a success that says the
+        # same thing is still a stated count, and dropping it would make that
+        # run a silent clean pass.
+        if result.kind == "unposted" and (
+            s.conclusion in _REPORTING or s.conclusion == SUCCESS
+        ):
+            count += result.count
+            unposted += result.count
+            continue
         if s.conclusion not in _REPORTING:
             continue
-        result = bugbot_result(s.summary)
         if result.kind == "found":
             count += result.count
         elif result.kind == "unknown":
             unknown = True
         # "none" (nothing new), "cancelled", "skipped" and "local" (no review)
         # report no findings.
-    return Reported(count, unknown, runs)
+    return Reported(count, unknown, runs, unposted)
 
 
 def _history_untrusted(reported: Reported) -> Decision:
@@ -488,6 +501,39 @@ def _history_untrusted(reported: Reported) -> Decision:
     )
 
 
+def _unposted_reason(reported: Reported, *, on_head: int = 0) -> str:
+    """Why findings Bugbot failed to post are still open.
+
+    ``count`` includes posted findings too. Name those only when fewer of
+    their threads remain than were posted (``on_head < posted``). A thread
+    count that covers ``count`` still leaves the unposted ones, which have
+    no thread a maintainer can accept.
+    """
+    n = reported.unposted
+    if n == 1:
+        failed = "Bugbot found 1 issue on this commit but failed to post it"
+    else:
+        failed = f"Bugbot found {n} issues on this commit but failed to post them"
+    posted = reported.count - n
+    if posted > 0 and on_head < posted:
+        if posted == 1:
+            return (
+                f"{failed}, and reported 1 other finding whose comment thread "
+                "is not on the current code (deleted, or posted elsewhere)"
+            )
+        return (
+            f"{failed}, and reported {posted} other findings whose comment "
+            "threads are not on the current code (deleted, or posted elsewhere)"
+        )
+    if on_head > 0:
+        cover = "it" if n == 1 else "them"
+        return (
+            f"{failed}, and accepting the threads on this commit does not "
+            f"cover {cover}"
+        )
+    return f"{failed}, so there is no comment thread to resolve"
+
+
 def _missing_findings(
     findings: list[threads.ObservedFinding], head_sha: str, reported: Reported
 ) -> str | None:
@@ -495,10 +541,14 @@ def _missing_findings(
     this commit was dealt with, or ``None``.
 
     Anyone with write access can delete a comment, and a deleted finding has no
-    thread to judge: the threads posted on this commit must be at least as many
-    as its runs said they found.
+    thread to judge. Posted findings are compared with the threads still on
+    this commit. Unposted findings have no thread, so they stay missing even
+    when the threads that were posted are all still here: ``None`` would let
+    accepting those threads green the gate and drop the unposted count.
     """
     on_head = sum(1 for f in findings if _on_head(f, head_sha))
+    if reported.unposted:
+        return _unposted_reason(reported, on_head=on_head)
     if on_head < reported.count:
         return (
             f"the reviewer reported {reported.count} finding(s) on this commit but "
@@ -507,13 +557,20 @@ def _missing_findings(
     return None
 
 
-def _missing_decision(reason: str) -> Decision:
+def _clear_word(reported: Reported) -> str:
+    """Pronoun for one unposted issue, or for a set of findings."""
+    if reported.unposted == 1 and reported.count == reported.unposted:
+        return "it"
+    return "them"
+
+
+def _missing_decision(reason: str, *, clear: str = "them") -> Decision:
     return Decision(
         outcome=FAILURE,
         title="AI review findings cannot be found",
         summary=(
             f"- {reason[:1].upper()}{reason[1:]}. A later clean run on the same "
-            "commit does not clear them.\n\n**What to do:**\n- Push a fix: the "
+            f"commit does not clear {clear}.\n\n**What to do:**\n- Push a fix: the "
             "reviewer re-reviews the new commit."
         ),
         findings_on_head=True,
@@ -585,6 +642,13 @@ def _with_accepted_findings(
         # Cannot tell what was reported: never green from here.
         return decision if not sticky else _history_untrusted(reported)
     posted_here = any(_on_head(f, head) for f in findings)
+    if reported.unposted and not posted_here:
+        # The count is real and no thread was posted, so a maintainer cannot
+        # accept it. A later clean run of this commit does not clear it: the
+        # code has not changed, and Bugbot may not find the same issue again.
+        return _missing_decision(
+            _unposted_reason(reported), clear=_clear_word(reported)
+        )
     if not reported.count and not posted_here:
         # The run ended neutral/failure without saying it found anything and
         # left no thread on this commit: an error or timeout, not findings.
@@ -596,21 +660,28 @@ def _with_accepted_findings(
             else dataclasses.replace(decision, findings_outstanding=len(open_))
         )
 
+    # Checked before anything goes green: a deleted finding cannot be judged,
+    # and an unposted finding never can (it has no thread).
+    missing = _missing_findings(findings, pull.head_sha, reported)
     if sticky and not open_ and not current:
         # Findings were reported on this very commit, yet none of the
         # reviewer's threads is left on it: deleted (anyone with write access
         # can delete a comment) or moved. Nothing shows they were accepted.
+        # An unposted count is named on its own: the generic sentence would
+        # hide it behind "threads were deleted".
+        if reported.unposted:
+            return _missing_decision(
+                missing or _unposted_reason(reported), clear=_clear_word(reported)
+            )
         return _missing_decision(
             "the reviewer reported findings on this commit in an earlier run, "
             "but none of its comment threads is on the current code (deleted, "
             "or the code moved)"
         )
-    # Checked before anything goes green: a deleted finding cannot be judged.
-    missing = _missing_findings(findings, pull.head_sha, reported)
 
     if policy is not None:
         if missing and (sticky or (not open_ and current)):
-            return _missing_decision(missing)
+            return _missing_decision(missing, clear=_clear_word(reported))
         if sticky or open_ or not current:
             # Sticky: _enforce runs the ledger on a SUCCESS anyway. Otherwise
             # the reported-findings verdict stands until nothing is open and
@@ -635,6 +706,10 @@ def _with_accepted_findings(
         # Nothing on the current code to judge: keep the reviewer's verdict.
         # When threads were reported and deleted (missing), leave the count
         # unset so a fallback comment does not claim 0 findings were left open.
+        # Unposted findings are not that verdict's "fix the findings" case:
+        # there is no thread, and the count could not be matched to one.
+        if reported.unposted and missing:
+            return _missing_decision(missing, clear=_clear_word(reported))
         return (
             decision
             if missing
@@ -659,7 +734,7 @@ def _with_accepted_findings(
         )
     if not open_ and not not_accepted:
         if missing:
-            return _missing_decision(missing)
+            return _missing_decision(missing, clear=_clear_word(reported))
         return dataclasses.replace(
             decision,
             outcome=SUCCESS,
@@ -1055,6 +1130,9 @@ def _reported_on(s: Signal) -> bool:
     """Whether a red run reviewed the code and states its final result (how
     many new findings, or none new with earlier ones still unresolved),
     rather than being cancelled or failing first."""
+    # ``unposted`` is not one of these. A commit with findings that were never
+    # posted cannot be greened by accepted threads, so that run must not
+    # satisfy ``reviewed_since`` for an acceptance from before a retarget.
     return s.conclusion in _REPORTING and bugbot_result(s.summary).kind in (
         "found",
         "none",

@@ -12,7 +12,7 @@ import pytest
 from test_cli import _gate_comment, _patch_event
 
 from aigate import cli, github, threads
-from aigate.gate import SUCCESS, Signal, decide
+from aigate.gate import FAILURE, SUCCESS, Signal, decide
 from aigate.ledger import Disposition, FindingFacts, dispose
 from aigate.reviewers import REVIEWERS
 
@@ -556,6 +556,244 @@ def test_a_thread_from_another_commit_does_not_count_for_this_one(mocker):
         _thread(resolved_by="maintainer", replies=["maintainer"], commit="0ld"),
     )
     assert cli.main(["gate"]) == 1
+
+
+# LIVE 2026-12-18: langfuse/infrastructure#1906. Neutral, and no thread posted.
+UNPOSTED_ONE = (
+    "Bugbot Analysis Progress (2m 27s elapsed)\n\n"
+    "✅ Gathered PR context (4s)\n✅ Completed bug detection (2m 20s)\n"
+    "✅ Posted analysis results (3s)\n\n"
+    "**Final Result:** Bugbot completed review but failed to post 1 issue.\n\n"
+    "Request ID: redacted\n"
+)
+
+
+def test_an_unposted_wording_is_a_count_not_an_unknown_summary():
+    summary = "**Final Result:** Bugbot completed review but failed to post 2 issues."
+    got = cli._reported_findings(["bugbot"], [_run("neutral", "t", summary)])
+    assert (got.count, got.unposted, got.unknown) == (2, 2, False)
+
+
+def test_a_clean_rerun_does_not_clear_findings_bugbot_failed_to_post(mocker, capsys):
+    # Run 1 concluded neutral and posted no thread. Run 2 on the same commit
+    # was a clean review. The finding was stated, nobody accepted it, and the
+    # code did not change, so the clean run does not clear it. The sentence is
+    # known, so this is not "history cannot be trusted".
+    cli._REPORTED_WORDINGS.clear()
+    runs = [
+        _run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+        _run(SUCCESS, "2026-12-18T16:28:29Z"),
+    ]
+    _setup(mocker, runs, author="dev")
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "AI review findings cannot be found" in body
+    assert "failed to post it" in body
+    assert "does not clear it" in body
+    assert "history cannot be trusted" not in body
+    assert "bugbot-unknown-wording" not in capsys.readouterr().err
+
+
+def test_an_unposted_run_on_its_own_names_the_missing_thread(mocker):
+    _setup(mocker, [_run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE)])
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "Fix the findings and push" not in body
+
+
+def test_a_missing_posted_finding_is_named_beside_an_unposted_one(mocker):
+    # No thread left. The message names the unposted issue and the posted
+    # findings whose threads are gone, not only the smaller unposted count.
+    found_two = FOUND_ONE.replace("1 potential issue", "2 potential issues")
+    runs = [
+        _run("neutral", "2026-12-18T15:00:00Z", found_two),
+        _run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+        _run(SUCCESS, "2026-12-18T16:28:29Z"),
+    ]
+    _setup(mocker, runs, author="dev")
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "2 other findings" in body
+    assert "deleted, or posted elsewhere" in body
+
+
+def test_one_accepted_thread_does_not_cover_an_earlier_unposted_finding(mocker):
+    # The unposted count and a later posted finding add up. The posted
+    # finding's thread is on the head, so the shortfall is the unposted
+    # issue, not a deleted thread.
+    runs = [
+        _run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+        _run("neutral", "2026-12-18T16:28:29Z", FOUND_ONE),
+    ]
+    _setup(
+        mocker,
+        runs,
+        _thread(resolved_by="maintainer", replies=["maintainer"]),
+    )
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "does not cover it" in body
+    assert "does not clear them" in body
+    assert "reported 2 finding(s)" not in body
+
+
+def test_accepted_threads_that_cover_the_count_still_leave_an_unposted_finding(
+    mocker,
+):
+    # on_head >= reported.count, and one of the count was never posted.
+    # Accepting every thread must not green the gate.
+    runs = [
+        _run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+        _run("neutral", "2026-12-18T16:28:29Z", FOUND_ONE),
+    ]
+    accepted = _thread(resolved_by="maintainer", replies=["maintainer"])
+    _setup(mocker, runs, accepted, {**accepted, "id": "PRRT_2"})
+    decision = cli.evaluate("o/r", PULL, "cursor[bot]", human_fallback=False)
+    assert decision.outcome == FAILURE
+    assert decision.findings_outstanding is None
+    assert decision.title == "AI review findings cannot be found"
+    assert "failed to post it" in decision.summary
+    assert cli.ACCEPTED_TITLE not in decision.title
+
+
+def test_one_accepted_thread_does_not_green_a_lone_unposted_finding(mocker):
+    # Partial post: the summary says one issue was not posted, and one thread
+    # is on the head. on_head >= count. Accepting that thread stays red.
+    _setup(
+        mocker,
+        [_run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE)],
+        _thread(resolved_by="maintainer", replies=["maintainer"]),
+    )
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "does not clear it" in body
+    assert "does not cover it" in body
+    assert cli.ACCEPTED_TITLE not in body
+
+
+def test_under_a_policy_an_accepted_thread_does_not_cover_an_unposted_finding(
+    mocker,
+):
+    import test_enforce as te
+
+    post = _policy_setup(
+        mocker,
+        [_run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE)],
+        _policy_thread(te.AUTHOR, [te.AUTHOR]),
+        policy=te.POLICY_NO_SECURITY,
+        roles={te.AUTHOR: "maintain"},
+    )
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "does not clear it" in body
+    assert "AI review findings resolved" not in body
+    assert post.call_args.args[4] == "failure"
+
+
+def test_a_human_approval_overrides_an_unposted_finding(mocker):
+    from test_cli import _approval
+
+    _setup(
+        mocker,
+        [_run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE)],
+        author="dev",
+    )
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "Human approval in place of AI review" in body
+    assert "could not be determined" in body
+    assert "overrides the AI review" in body
+    assert "0 AI review findings were left open" not in body
+
+
+def test_a_human_approval_overrides_an_unposted_finding_after_a_clean_rerun(mocker):
+    from test_cli import _approval
+
+    _setup(
+        mocker,
+        [
+            _run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+            _run(SUCCESS, "2026-12-18T16:28:29Z"),
+        ],
+        author="dev",
+    )
+    mocker.patch.object(github, "pull_reviews", return_value=[_approval("reviewer")])
+    assert cli.main(["gate"]) == 0
+    body = _gate_comment()
+    assert "Human approval in place of AI review" in body
+    assert "could not be determined" in body
+    assert "0 AI review findings were left open" not in body
+
+
+def test_an_unposted_finding_with_some_threads_left_names_both(mocker):
+    # on_head > 0 but short of the posted count. Name the unposted issue and
+    # the posted findings whose threads are gone.
+    found_two = FOUND_ONE.replace("1 potential issue", "2 potential issues")
+    runs = [
+        _run("neutral", "2026-12-18T15:00:00Z", found_two),
+        _run("neutral", "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+    ]
+    _setup(
+        mocker,
+        runs,
+        _thread(resolved_by="maintainer", replies=["maintainer"]),
+    )
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "2 other findings" in body
+    assert "deleted, or posted elsewhere" in body
+    assert "does not clear them" in body
+
+
+def test_a_failure_conclusion_that_failed_to_post_sticks_through_a_clean_rerun(
+    mocker,
+):
+    runs = [
+        _run("failure", "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+        _run(SUCCESS, "2026-12-18T16:28:29Z"),
+    ]
+    _setup(mocker, runs, author="dev")
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "does not clear it" in body
+
+
+def test_a_success_that_failed_to_post_is_not_a_clean_pass(mocker, capsys):
+    cli._REPORTED_WORDINGS.clear()
+    _setup(mocker, [_run(SUCCESS, "2026-12-18T16:00:33Z", UNPOSTED_ONE)])
+    assert cli.main(["gate"]) == 1
+    body = _gate_comment()
+    assert "failed to post it" in body
+    assert "does not clear it" in body
+    assert "bugbot-unknown-wording" not in capsys.readouterr().err
+
+
+def test_a_later_clean_run_does_not_clear_an_unposted_success(mocker):
+    runs = [
+        _run(SUCCESS, "2026-12-18T16:00:33Z", UNPOSTED_ONE),
+        _run(SUCCESS, "2026-12-18T16:28:29Z"),
+    ]
+    _setup(mocker, runs, author="dev")
+    assert cli.main(["gate"]) == 1
+    assert "failed to post it" in _gate_comment()
+
+
+def test_an_unposted_count_under_success_is_still_counted():
+    got = cli._reported_findings(["bugbot"], [_run(SUCCESS, "t", UNPOSTED_ONE)])
+    assert (got.count, got.unposted, got.unknown) == (1, 1, False)
+
+
+def test_an_unposted_run_does_not_count_as_reviewed_since_a_retarget():
+    assert cli._reported_on(_run("neutral", "t", UNPOSTED_ONE)) is False
+    assert cli._reported_on(_run("neutral", "t", FOUND_ONE)) is True
 
 
 def test_a_summary_in_an_unknown_wording_fails_closed(mocker):
