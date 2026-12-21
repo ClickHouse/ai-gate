@@ -87,6 +87,18 @@ LIVE = {
         "Request ID: redacted\n",
         BugbotResult("unposted", 1),
     ),
+    # LIVE 2026-12-21: a 37k-line upstream sync, neutral. The marker is the
+    # whole result line; the reason is on the next line.
+    "too large": (
+        "Bugbot Analysis Progress (16s elapsed)\n\n"
+        "✅ Diff is too large to review (16s)\n\n"
+        "**Result:** <!-- BUGBOT_TOO_LARGE_TO_REVIEW -->\n"
+        "This PR is too large for Bugbot to review. It changes 37,452 lines and "
+        "3,894,043 characters. Split the change into smaller pull requests to get "
+        "a review.\n\n"
+        "Request ID: redacted\n",
+        BugbotResult("too_large"),
+    ),
 }
 
 
@@ -128,6 +140,9 @@ def test_the_live_summaries_are_read(name):
         "**Final Result:** Bugbot completed review but failed to post 1 issue. "
         "1 previously reported issue remain unresolved.\n",
         "**Result:** Bugbot completed review but failed to post 1 issue.\n",
+        # The size-limit marker under the other label, or with more on its line.
+        "**Final Result:** <!-- BUGBOT_TOO_LARGE_TO_REVIEW -->\n",
+        "**Result:** <!-- BUGBOT_TOO_LARGE_TO_REVIEW --> found 1 potential issue\n",
         # Nothing at all.
         "",
         None,

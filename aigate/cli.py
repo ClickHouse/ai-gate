@@ -474,7 +474,7 @@ def _reported_findings(required: list[str], history: list[Signal]) -> Reported:
         elif result.kind == "unknown":
             unknown = True
         # "none" (nothing new), "cancelled", "skipped" and "local" (no review)
-        # report no findings.
+        # and "too_large" (reviewed nothing) report no findings.
     return Reported(count, unknown, runs, unposted)
 
 

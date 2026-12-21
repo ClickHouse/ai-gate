@@ -6,10 +6,12 @@ from aigate.gate import (
     FIX_FINDINGS_STEP,
     PENDING,
     SUCCESS,
+    TOO_LARGE_STEP,
     Signal,
     all_required_green,
     decide,
     is_clean,
+    unknown_result_lines,
 )
 from aigate.reviewers import REVIEWERS, Reviewer
 
@@ -41,6 +43,42 @@ def test_success_that_failed_to_post_is_not_a_clean_pass():
     assert ok is False and waiting
     decision = decide(["bugbot"], [run])
     assert decision.outcome == FAILURE and decision.findings_only
+
+
+def test_too_large_is_not_clean_not_findings_and_not_a_rerun():
+    # LIVE 2026-12-21: over Bugbot's size limit it reviews nothing (neutral).
+    summary = (
+        "**Result:** <!-- BUGBOT_TOO_LARGE_TO_REVIEW -->\n"
+        "This PR is too large for Bugbot to review.\n"
+    )
+    run = Signal(
+        app_slug=BUGBOT,
+        name=BUGBOT_NAME,
+        conclusion="neutral",
+        summary=summary,
+        completed_at="2026-12-21T04:33:07Z",
+    )
+    assert not is_clean(run)
+    assert unknown_result_lines([run]) == []
+    d = decide(["bugbot"], [run])
+    assert d.outcome == FAILURE
+    assert d.title == "Too large for AI review"
+    assert "size limit" in d.summary
+    assert TOO_LARGE_STEP in d.summary
+    assert FIX_FINDINGS_STEP not in d.summary
+    assert BUGBOT_RERUN_COMMENT not in d.summary
+    assert not d.findings_on_head and not d.findings_only
+
+
+def test_too_large_marker_from_another_app_is_not_bugbot():
+    run = Signal(
+        app_slug="someone-else",
+        name=BUGBOT_NAME,
+        conclusion=SUCCESS,
+        summary="**Result:** <!-- BUGBOT_TOO_LARGE_TO_REVIEW -->\n",
+        completed_at="2026-12-21T04:33:07Z",
+    )
+    assert decide(["bugbot"], [run]).outcome != SUCCESS
 
 
 def test_clean_bugbot_success_passes():

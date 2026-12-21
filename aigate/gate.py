@@ -124,6 +124,11 @@ FIX_FINDINGS_STEP = (
     "gate re-runs by itself."
 )
 
+TOO_LARGE_STEP = (
+    "Split the change into smaller pull requests, each of which the reviewer "
+    "can review."
+)
+
 
 # What a Cursor Bugbot run's check summary says it did, from its LAST result
 # line: "**Final Result:** ..." when it reviewed, "**Result:** ..." when it was
@@ -149,6 +154,7 @@ FIX_FINDINGS_STEP = (
 #                                                     (2026-12-03)
 #   **Final Result:** Bugbot completed review but failed to post 1 issue.
 #                                                     (2026-12-18)
+#   **Result:** <!-- BUGBOT_TOO_LARGE_TO_REVIEW -->   (2026-12-21)
 # Anything else is not understood.
 _RESULT_LINE = re.compile(r"^[ \t]*\*\*(Final Result|Result):\*\*[ \t]*(.*?)[ \t]*$")
 _CARRIED = r"(?: [0-9]+ previously reported issues? remains? unresolved\.)?"
@@ -193,13 +199,22 @@ _CANCEL_LINE = re.compile(
     r"|a new commit was pushed to the PR)\.?"
 )
 
+# The diff is over Bugbot's size limit (live 2026-12-21, neutral, a 37k-line
+# change): it reviewed nothing and says so with this marker as the whole
+# result line, the reason on the next. That is ``too_large``: never clean and
+# never findings (no thread, no count). It is not a no-review either: a
+# ``bugbot run`` of the same diff hits the same limit, so the gate does not
+# wait for one. A person's approval of the commit stands in, as for any
+# review that is not clean.
+_TOO_LARGE_LINE = "<!-- BUGBOT_TOO_LARGE_TO_REVIEW -->"
+
 
 @dataclass(frozen=True)
 class BugbotResult:
     """What a Bugbot run's summary says: ``kind`` is ``found`` (``count`` new
     findings), ``unposted`` (``count`` findings it failed to post), ``none``
     (no new ones), ``cancelled``, ``skipped`` or ``local`` (no review,
-    ``NO_REVIEW``) or ``unknown``."""
+    ``NO_REVIEW``), ``too_large`` (over Bugbot's size limit) or ``unknown``."""
 
     kind: str
     count: int = 0
@@ -227,6 +242,8 @@ def bugbot_result(summary: str | None) -> BugbotResult:
             return BugbotResult("local")
     elif _CANCEL_LINE.fullmatch(text):
         return BugbotResult("cancelled")
+    elif text == _TOO_LARGE_LINE:
+        return BugbotResult("too_large")
     return BugbotResult("unknown")
 
 
@@ -307,6 +324,16 @@ def failed_to_post(signal: Signal) -> bool:
     )
 
 
+def is_too_large(signal: Signal) -> bool:
+    """Whether Bugbot says the diff is over its size limit: it reviewed
+    nothing, so the run is neither clean nor findings."""
+    return (
+        is_reviewer_run(signal, REVIEWERS["bugbot"])
+        and bool(signal.summary)
+        and bugbot_result(signal.summary).kind == "too_large"
+    )
+
+
 def is_clean(signal: Signal) -> bool:
     """Whether a reviewer's run is a clean pass: ``success``, or Bugbot
     reposting a clean local review of this diff (``neutral`` on GitHub).
@@ -384,6 +411,7 @@ def decide(
     found_issues = False
     findings_on_head = False
     only_findings = True
+    too_large = False
 
     for key in required:
         rv = REVIEWERS[key]
@@ -414,7 +442,11 @@ def decide(
             rv.has_threads
             and any(
                 failed_to_post(s)
-                or (s.conclusion in ("neutral", "failure") and not is_clean(s))
+                or (
+                    s.conclusion in ("neutral", "failure")
+                    and not is_clean(s)
+                    and not is_too_large(s)
+                )
                 for s in mine
             )
         )
@@ -433,17 +465,29 @@ def decide(
             # A success that failed to post is findings, not "ask for a fresh
             # review": a re-run of this commit does not clear a stated count.
             unposted_run = failed_to_post(latest)
+            # Over the size limit is no findings and no "ask for a fresh
+            # review": a re-run of the same diff hits the same limit.
+            too_large_run = is_too_large(latest)
+            too_large = too_large or too_large_run
             meaning = (
                 "completed its review but failed to post findings"
                 if unposted_run
-                else _CONCLUSION_MEANING.get(raw, "did not give a clean pass")
+                else (
+                    "could not review this pull request: the change is over "
+                    "its size limit"
+                    if too_large_run
+                    else _CONCLUSION_MEANING.get(raw, "did not give a clean pass")
+                )
             )
-            found_issues = found_issues or raw == "neutral" or unposted_run
+            found_issues = found_issues or (
+                (raw == "neutral" or unposted_run) and not too_large_run
+            )
             # Bugbot reports findings as ``neutral``, or as ``failure`` where it
             # is set to fail on unresolved findings.
             only_findings = (
                 only_findings
                 and rv.has_threads
+                and not too_large_run
                 and (raw in ("neutral", "failure") or unposted_run)
             )
             failed.append(f"{rv.label} {meaning} (check concluded '{raw}').")
@@ -455,6 +499,8 @@ def decide(
         # re-run on the same commit does not clear findings).
         if found_issues or only_findings:
             steps = [FIX_FINDINGS_STEP]
+        elif too_large:
+            steps = [TOO_LARGE_STEP]
         else:
             steps = [
                 f"Ask for a fresh review: post `{BUGBOT_RERUN_COMMENT}` as a new "
@@ -465,7 +511,11 @@ def decide(
             title=(
                 f"{failed_labels[0]} found issues"
                 if found_issues and len(failed_labels) == 1
-                else "AI review not clean"
+                else (
+                    "Too large for AI review"
+                    if too_large and not found_issues and len(failed_labels) == 1
+                    else "AI review not clean"
+                )
             ),
             summary=_summary(failed, passed, steps),
             findings_on_head=findings_on_head,
